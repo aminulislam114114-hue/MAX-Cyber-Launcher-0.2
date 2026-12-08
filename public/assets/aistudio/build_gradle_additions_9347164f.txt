@@ -1,0 +1,30 @@
+// নিচের dependency গুলো আপনার app/build.gradle.kts এর dependencies { } ব্লকে যোগ করুন
+
+dependencies {
+    // ... আপনার বিদ্যমান dependencies ...
+
+    // CameraX
+    implementation("androidx.camera:camera-core:1.3.4")
+    implementation("androidx.camera:camera-camera2:1.3.4")
+    implementation("androidx.camera:camera-lifecycle:1.3.4")
+
+    // ML Kit Face Detection (শুধু face presence/landmark detect করতে, identity match করে না)
+    implementation("com.google.mlkit:face-detection:16.1.7")
+
+    // TensorFlow Lite (MobileFaceNet দিয়ে identity embedding বের করার জন্য)
+    implementation("org.tensorflow:tensorflow-lite:2.16.1")
+    implementation("org.tensorflow:tensorflow-lite-support:0.4.4")
+
+    // WorkManager (পর্যায়ক্রমিক চেক শিডিউল করার জন্য)
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
+
+    // Encrypted SharedPreferences (embedding নিরাপদে সেভ রাখতে)
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
+
+    // Lifecycle (LifecycleService)
+    implementation("androidx.lifecycle:lifecycle-service:2.8.6")
+}
+
+// ⚠️ মনে রাখবেন:
+// mobilefacenet.tflite মডেল ফাইলটা নিজে ডাউনলোড করে app/src/main/assets/ ফোল্ডারে রাখতে হবে।
+// (ওপেন-সোর্স MobileFaceNet .tflite মডেল GitHub/TensorFlow Hub থেকে পাওয়া যায়)

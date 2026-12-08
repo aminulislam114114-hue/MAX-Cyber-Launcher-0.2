@@ -1,0 +1,46 @@
+<!--
+  নিচের অংশগুলো আপনার মূল AndroidManifest.xml এ merge করুন।
+-->
+
+<!-- ===== Permissions (manifest root এর ভিতরে, <application> ট্যাগের বাইরে) ===== -->
+<uses-permission android:name="android.permission.CAMERA" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+<uses-feature android:name="android.hardware.camera.front" android:required="true" />
+
+<!-- ===== <application> ট্যাগের ভিতরে যোগ করুন ===== -->
+
+<!-- Enrollment Activity -->
+<activity
+    android:name=".faceguard.EnrollmentActivity"
+    android:exported="false"
+    android:theme="@style/Theme.MX.Compose" />
+
+<!-- Foreground Service (lifecycle-aware, background camera check চালায়) -->
+<service
+    android:name=".faceguard.FaceGuardService"
+    android:exported="false"
+    android:foregroundServiceType="camera" />
+
+<!-- Unlock event receiver -->
+<receiver
+    android:name=".faceguard.UnlockReceiver"
+    android:exported="false">
+    <intent-filter>
+        <action android:name="android.intent.action.USER_PRESENT" />
+    </intent-filter>
+</receiver>
+
+<!-- Device Admin receiver — lockNow() কল করার জন্য আবশ্যক -->
+<receiver
+    android:name=".faceguard.FaceGuardDeviceAdminReceiver"
+    android:exported="true"
+    android:permission="android.permission.BIND_DEVICE_ADMIN">
+    <meta-data
+        android:name="android.app.device_admin"
+        android:resource="@xml/face_guard_device_admin" />
+    <intent-filter>
+        <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+    </intent-filter>
+</receiver>

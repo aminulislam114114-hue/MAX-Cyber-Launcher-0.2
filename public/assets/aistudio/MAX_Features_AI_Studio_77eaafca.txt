@@ -1,0 +1,2836 @@
+MAX LAUNCHER FEATURES - ALL CODE IN ONE FILE (for Google AI Studio)
+Package: com.cyberos.nexuslauncher
+Every file starts with a line like:  ===== FILE: <path> =====
+Create each file at that path in the Android project (kotlin files go under app/src/main/java/..., xml/values under app/src/main/res/...).
+Not compiled: it was written without an Android SDK. Fix compile errors file by file.
+Requires the earlier Solo Leveling theme package (PremiumThemeManager, ThemeStoreScreen).
+
+===== FILE: app/src/main/java/com/cyberos/nexuslauncher/data/AppRepository.kt =====
+package com.cyberos.nexuslauncher.data
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.BitmapFactory
+import android.util.LruCache
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.graphics.drawable.toBitmap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+data class AppInfo(val pkg: String, val label: String, val installTime: Long)
+
+object AppRepository {
+    suspend fun load(ctx: Context): List<AppInfo> = withContext(Dispatchers.IO) {
+        val pm = ctx.packageManager
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        pm.queryIntentActivities(intent, 0)
+            .map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
+            .distinctBy { it.first }
+            .filter { it.first != ctx.packageName }
+            .map { (pkg, label) ->
+                AppInfo(pkg, label, runCatching { pm.getPackageInfo(pkg, 0).firstInstallTime }.getOrDefault(0L))
+            }
+    }
+
+    fun launch(ctx: Context, pkg: String) {
+        ctx.packageManager.getLaunchIntentForPackage(pkg)?.let {
+            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            ctx.startActivity(it)
+        }
+    }
+}
+
+/** Small in-memory icon cache so scrolling never decodes icons on the main thread. */
+object AppIcons {
+    private val cache = LruCache<String, ImageBitmap>(300)
+    private fun key(pkg: String, stamp: Long) = "$pkg#$stamp"
+
+    fun peek(pkg: String, stamp: Long): ImageBitmap? = cache.get(key(pkg, stamp))
+
+    suspend fun get(ctx: Context, store: MaxStore, pkg: String): ImageBitmap? = withContext(Dispatchers.Default) {
+        val stamp = store.iconStamp[pkg] ?: 0L
+        cache.get(key(pkg, stamp)) ?: runCatching {
+            val file = store.iconFile(pkg)
+            val bmp = if (file.exists()) BitmapFactory.decodeFile(file.path)
+            else ctx.packageManager.getApplicationIcon(pkg).toBitmap(128, 128)
+            bmp?.asImageBitmap()
+        }.getOrNull()?.also { cache.put(key(pkg, stamp), it) }
+    }
+
+    suspend fun preload(ctx: Context, store: MaxStore, pkgs: List<String>) {
+        pkgs.forEach { get(ctx, store, it) }
+    }
+}
+
+@Composable
+fun rememberAppIcon(pkg: String): ImageBitmap? {
+    val ctx = LocalContext.current
+    val store = remember { MaxStore.get(ctx) }
+    val stamp = store.iconStamp[pkg] ?: 0L
+    return produceState(AppIcons.peek(pkg, stamp), pkg, stamp) {
+        value = AppIcons.get(ctx, store, pkg)
+    }.value
+}
+
+@Composable
+fun rememberInstalledApps(): List<AppInfo> {
+    val ctx = LocalContext.current
+    return produceState(emptyList<AppInfo>()) { value = AppRepository.load(ctx) }.value
+}
+
+===== FILE: app/src/main/java/com/cyberos/nexuslauncher/data/MaxStore.kt =====
+package com.cyberos.nexuslauncher.data
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.util.Base64
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.security.SecureRandom
+import java.util.UUID
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
+
+sealed class RingSlot {
+    data class App(val pkg: String) : RingSlot()
+    data class Folder(val id: String, val name: String, val pkgs: List<String>) : RingSlot()
+    data class Special(val id: String) : RingSlot()
+}
+
+data class Note(val id: String, val text: String, val updated: Long)
+
+/** One place for all MAX launcher data. Compose-observable, saved in SharedPreferences. */
+class MaxStore private constructor(ctx: Context) {
+    private val app = ctx.applicationContext
+    private val sp = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    // ---------------- simple settings ----------------
+    var brightGlow by mutableStateOf(sp.getBoolean("glow", false))
+        private set
+    var doubleTapLock by mutableStateOf(sp.getBoolean("double_tap_lock", true))
+        private set
+    var fontId by mutableStateOf(sp.getString("font", "system_mono") ?: "system_mono")
+        private set
+    var fingerprintLock by mutableStateOf(sp.getBoolean("lock_finger", false))
+        private set
+
+    fun setBrightGlow(v: Boolean) { brightGlow = v; sp.edit().putBoolean("glow", v).apply() }
+    fun setDoubleTapLock(v: Boolean) { doubleTapLock = v; sp.edit().putBoolean("double_tap_lock", v).apply() }
+    fun setFont(id: String) { fontId = id; sp.edit().putString("font", id).apply() }
+    fun setFingerprintLock(v: Boolean) { fingerprintLock = v; sp.edit().putBoolean("lock_finger", v).apply() }
+
+    // ---------------- hidden apps ----------------
+    val hidden = mutableStateListOf<String>().apply { addAll(sp.getStringSet("hidden", emptySet()).orEmpty()) }
+    fun hide(pkg: String) { if (pkg !in hidden) { hidden.add(pkg); sp.edit().putStringSet("hidden", hidden.toSet()).apply() } }
+    fun unhide(pkg: String) { hidden.remove(pkg); sp.edit().putStringSet("hidden", hidden.toSet()).apply() }
+
+    // ---------------- custom app names / icons ----------------
+    val customNames = mutableStateMapOf<String, String>().apply { putAll(readMap("names")) }
+    val iconStamp = mutableStateMapOf<String, Long>()
+
+    fun label(pkg: String, default: String): String = customNames[pkg] ?: default
+    fun setName(pkg: String, name: String?) {
+        if (name.isNullOrBlank()) customNames.remove(pkg) else customNames[pkg] = name.trim()
+        val o = JSONObject(); customNames.forEach { (k, v) -> o.put(k, v) }
+        sp.edit().putString("names", o.toString()).apply()
+    }
+    fun iconFile(pkg: String): File = File(File(app.filesDir, "app_icons").apply { mkdirs() }, "$pkg.png")
+    fun saveIcon(pkg: String, bmp: Bitmap) {
+        FileOutputStream(iconFile(pkg)).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        iconStamp[pkg] = System.currentTimeMillis()
+    }
+    fun resetIcon(pkg: String) { iconFile(pkg).delete(); iconStamp[pkg] = System.currentTimeMillis() }
+
+    // ---------------- orbit ring ----------------
+    val ring = mutableStateListOf<RingSlot>().apply { addAll(readRing()) }
+
+    fun seedRingIfEmpty(pkgs: List<String>) { if (ring.isEmpty()) { pkgs.forEach { ring.add(RingSlot.App(it)) }; saveRing() } }
+    fun addApps(pkgs: List<String>) {
+        pkgs.filter { p -> ring.none { it is RingSlot.App && it.pkg == p } }.forEach { ring.add(RingSlot.App(it)) }
+        saveRing()
+    }
+    fun removeApp(pkg: String) { ring.removeAll { it is RingSlot.App && it.pkg == pkg }; saveRing() }
+    fun removeSlot(slot: RingSlot) { ring.remove(slot); saveRing() }
+    fun ensureSpecial(id: String) { if (ring.none { it is RingSlot.Special && it.id == id }) { ring.add(RingSlot.Special(id)); saveRing() } }
+    fun createFolder(name: String, pkgs: List<String>) {
+        if (pkgs.isEmpty()) return
+        ring.removeAll { it is RingSlot.App && it.pkg in pkgs }
+        ring.add(RingSlot.Folder(UUID.randomUUID().toString(), name.ifBlank { "FOLDER" }, pkgs))
+        saveRing()
+    }
+    fun removeFromFolder(folderId: String, pkg: String) {
+        val i = ring.indexOfFirst { it is RingSlot.Folder && it.id == folderId }
+        if (i < 0) return
+        val f = ring[i] as RingSlot.Folder
+        val left = f.pkgs - pkg
+        if (left.isEmpty()) ring.removeAt(i) else ring[i] = f.copy(pkgs = left)
+        if (ring.none { it is RingSlot.App && it.pkg == pkg }) ring.add(RingSlot.App(pkg))
+        saveRing()
+    }
+
+    private fun saveRing() {
+        val arr = JSONArray()
+        ring.forEach { s ->
+            val o = JSONObject()
+            when (s) {
+                is RingSlot.App -> o.put("t", "app").put("pkg", s.pkg)
+                is RingSlot.Folder -> o.put("t", "folder").put("id", s.id).put("name", s.name).put("pkgs", JSONArray(s.pkgs))
+                is RingSlot.Special -> o.put("t", "sp").put("id", s.id)
+            }
+            arr.put(o)
+        }
+        sp.edit().putString("ring", arr.toString()).apply()
+    }
+
+    private fun readRing(): List<RingSlot> = runCatching {
+        val arr = JSONArray(sp.getString("ring", "[]"))
+        (0 until arr.length()).mapNotNull { i ->
+            val o = arr.getJSONObject(i)
+            when (o.getString("t")) {
+                "app" -> RingSlot.App(o.getString("pkg"))
+                "folder" -> {
+                    val a = o.getJSONArray("pkgs")
+                    RingSlot.Folder(o.getString("id"), o.getString("name"), (0 until a.length()).map { a.getString(it) })
+                }
+                "sp" -> RingSlot.Special(o.getString("id"))
+                else -> null
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    // ---------------- app lock ----------------
+    val lockedApps = mutableStateListOf<String>().apply { addAll(sp.getStringSet("locked", emptySet()).orEmpty()) }
+    var hasPin by mutableStateOf(sp.contains("pin"))
+        private set
+
+    fun isLocked(pkg: String) = pkg in lockedApps
+    fun lockApp(pkg: String) { if (pkg !in lockedApps) { lockedApps.add(pkg); sp.edit().putStringSet("locked", lockedApps.toSet()).apply() } }
+    fun unlockApp(pkg: String) { lockedApps.remove(pkg); sp.edit().putStringSet("locked", lockedApps.toSet()).apply() }
+
+    private fun derive(pin: String, salt: ByteArray): ByteArray =
+        SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1").generateSecret(PBEKeySpec(pin.toCharArray(), salt, 20000, 160)).encoded
+
+    fun setPin(pin: String) {
+        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val v = Base64.encodeToString(salt, Base64.NO_WRAP) + ":" + Base64.encodeToString(derive(pin, salt), Base64.NO_WRAP)
+        sp.edit().putString("pin", v).apply()
+        hasPin = true
+    }
+    fun checkPin(pin: String): Boolean {
+        val parts = sp.getString("pin", null)?.split(":") ?: return false
+        if (parts.size != 2) return false
+        return derive(pin, Base64.decode(parts[0], Base64.NO_WRAP)).contentEquals(Base64.decode(parts[1], Base64.NO_WRAP))
+    }
+
+    // ---------------- hidden notes ----------------
+    val notes = mutableStateListOf<Note>().apply { addAll(readNotes()) }
+    fun saveNote(id: String?, text: String) {
+        val now = System.currentTimeMillis()
+        val i = notes.indexOfFirst { it.id == id }
+        if (i >= 0) notes[i] = notes[i].copy(text = text, updated = now) else notes.add(0, Note(UUID.randomUUID().toString(), text, now))
+        persistNotes()
+    }
+    fun deleteNote(id: String) { notes.removeAll { it.id == id }; persistNotes() }
+    private fun persistNotes() {
+        val arr = JSONArray()
+        notes.forEach { arr.put(JSONObject().put("id", it.id).put("text", it.text).put("u", it.updated)) }
+        sp.edit().putString("notes", arr.toString()).apply()
+    }
+    private fun readNotes(): List<Note> = runCatching {
+        val arr = JSONArray(sp.getString("notes", "[]"))
+        (0 until arr.length()).map { val o = arr.getJSONObject(it); Note(o.getString("id"), o.getString("text"), o.optLong("u")) }
+    }.getOrDefault(emptyList())
+
+    // ---------------- local name book (dialer) ----------------
+    val nameBook = mutableStateMapOf<String, String>().apply { putAll(readMap("namebook")) }
+    private fun norm(number: String) = number.filter { it.isDigit() }.takeLast(10)
+    fun lookupName(number: String): String? = nameBook[norm(number)]
+    fun saveName(number: String, name: String) {
+        val k = norm(number); if (k.length < 3 || name.isBlank()) return
+        nameBook[k] = name.trim()
+        val o = JSONObject(); nameBook.forEach { (a, b) -> o.put(a, b) }
+        sp.edit().putString("namebook", o.toString()).apply()
+    }
+
+    private fun readMap(key: String): Map<String, String> = runCatching {
+        val o = JSONObject(sp.getString(key, "{}"))
+        o.keys().asSequence().associateWith { o.getString(it) }
+    }.getOrDefault(emptyMap())
+
+    companion object {
+        const val PREFS = "max_launcher"
+        @Volatile private var instance: MaxStore? = null
+        fun get(ctx: Context): MaxStore =
+            instance ?: synchronized(this) { instance ?: MaxStore(ctx).also { instance = it } }
+    }
+}
+
+===== FILE: app/src/main/java/com/cyberos/nexuslauncher/dialer/HackerDialer.kt =====
+package com.cyberos.nexuslauncher.dialer
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.ContactsContract
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.Icon
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import com.cyberos.nexuslauncher.R
+import com.cyberos.nexuslauncher.data.MaxStore
+import com.cyberos.nexuslauncher.home.MaxHomeController
+import com.cyberos.nexuslauncher.ui.BlinkingCursor
+import com.cyberos.nexuslauncher.ui.HackerButton
+import com.cyberos.nexuslauncher.ui.HackerDialog
+import com.cyberos.nexuslauncher.ui.HackerField
+import com.cyberos.nexuslauncher.ui.HackerText
+import com.cyberos.nexuslauncher.ui.Hx
+import com.cyberos.nexuslauncher.ui.hackerBackground
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+
+/** Finds a name for a number: 1) phone contacts  2) the local name book. No online lookup. */
+object CallerNames {
+    suspend fun resolve(ctx: Context, store: MaxStore, number: String): String? = withContext(Dispatchers.IO) {
+        if (number.count { it.isDigit() } < 3) return@withContext null
+        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) {
+            val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(number))
+            runCatching {
+                ctx.contentResolver.query(uri, arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME), null, null, null)?.use {
+                    if (it.moveToFirst()) return@withContext it.getString(0)
+                }
+            }
+        }
+        store.lookupName(number)
+    }
+}
+
+@Composable
+fun HackerDialerScreen(controller: MaxHomeController, onClose: () -> Unit) {
+    val ctx = LocalContext.current
+    val store = controller.store
+    var number by remember { mutableStateOf("") }
+    var name by remember { mutableStateOf<String?>(null) }
+    var calling by remember { mutableStateOf(false) }
+    var showSave by remember { mutableStateOf(false) }
+    var saveName by remember { mutableStateOf("") }
+
+    BackHandler(onBack = onClose)
+
+    val perms = remember { arrayOf(Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE) }
+    val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
+    LaunchedEffect(Unit) {
+        val missing = perms.filter { ContextCompat.checkSelfPermission(ctx, it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) permLauncher.launch(missing.toTypedArray())
+    }
+
+    // look the name up while typing (re-runs when the local name book changes too)
+    LaunchedEffect(number, store.nameBook.size) { name = CallerNames.resolve(ctx, store, number) }
+
+    // show "CALLING // name" for a moment, then hand over to the phone
+    LaunchedEffect(calling) {
+        if (calling) {
+            delay(1100)
+            val granted = ContextCompat.checkSelfPermission(ctx, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+            val i = Intent(if (granted) Intent.ACTION_CALL else Intent.ACTION_DIAL, Uri.fromParts("tel", number, null))
+            runCatching { ctx.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+            calling = false
+        }
+    }
+
+    Box(Modifier.fillMaxSize().hackerBackground().pointerInput(Unit) { detectTapGestures { } }) {
+        Icon(
+            Icons.Default.Close, null, tint = Hx.dim,
+            modifier = Modifier.align(Alignment.TopEnd).padding(20.dp).size(28.dp).clickable(onClick = onClose),
+        )
+        Column(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            HackerText("> MAX.TEL // " + stringResource(R.string.dialer_title).uppercase(), Hx.cyan, 14.sp, bold = true, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(30.dp))
+
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center, modifier = Modifier.fillMaxWidth()) {
+                HackerText(number, Hx.green, 30.sp, bold = true, maxLines = 1)
+                BlinkingCursor()
+            }
+            Spacer(Modifier.height(6.dp))
+            val known = name != null
+            HackerText(
+                when {
+                    number.length < 3 -> "ID: ..."
+                    known -> "ID: ${name!!.uppercase()}"
+                    else -> "ID: " + stringResource(R.string.dialer_unknown).uppercase()
+                },
+                if (known) Hx.green else Hx.dim, 14.sp, bold = known,
+            )
+            if (number.length >= 3 && !known) {
+                HackerButton(stringResource(R.string.dialer_save_name), { saveName = ""; showSave = true }, Hx.amber)
+            } else Spacer(Modifier.height(40.dp))
+
+            Spacer(Modifier.weight(1f))
+
+            listOf(listOf("1", "2", "3"), listOf("4", "5", "6"), listOf("7", "8", "9"), listOf("*", "0", "#")).forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                    row.forEach { k ->
+                        Box(
+                            Modifier.padding(vertical = 7.dp).size(70.dp).clip(CircleShape)
+                                .border(1.dp, Hx.green.copy(alpha = 0.5f), CircleShape)
+                                .pointerInput(k) {
+                                    detectTapGestures(
+                                        onTap = { if (number.length < 20) number += k },
+                                        onLongPress = { if (k == "0" && number.length < 20) number += "+" },
+                                    )
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) { HackerText(k, Hx.green, 26.sp, bold = true) }
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+                Spacer(Modifier.size(70.dp))
+                Box(
+                    Modifier.size(76.dp).clip(CircleShape).border(2.dp, Hx.green, CircleShape)
+                        .clickable { if (number.isNotEmpty() && !calling) calling = true },
+                    contentAlignment = Alignment.Center,
+                ) { Icon(Icons.Default.Call, stringResource(R.string.dialer_call), tint = Hx.green, modifier = Modifier.size(34.dp)) }
+                Box(
+                    Modifier.size(70.dp).pointerInput(Unit) {
+                        detectTapGestures(onTap = { number = number.dropLast(1) }, onLongPress = { number = "" })
+                    },
+                    contentAlignment = Alignment.Center,
+                ) { HackerText("⌫", Hx.amber, 26.sp, bold = true) }
+            }
+        }
+
+        if (calling) {
+            Box(Modifier.fillMaxSize().hackerBackground(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    HackerText("// " + stringResource(R.string.dialer_calling).uppercase(), Hx.dim, 13.sp)
+                    Spacer(Modifier.height(8.dp))
+                    HackerText((name ?: stringResource(R.string.dialer_unknown)).uppercase(), Hx.green, 24.sp, bold = true)
+                    Spacer(Modifier.height(6.dp))
+                    HackerText(number, Hx.cyan, 18.sp)
+                }
+            }
+        }
+    }
+
+    if (showSave) {
+        HackerDialog({ showSave = false }, stringResource(R.string.dialer_save_name)) {
+            HackerText(number, Hx.cyan, 14.sp)
+            Spacer(Modifier.height(8.dp))
+            HackerField(saveName, { saveName = it }, stringResource(R.string.dialer_name_hint))
+            Spacer(Modifier.height(12.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                HackerButton(stringResource(R.string.cancel), { showSave = false }, Hx.dim)
+                HackerButton(stringResource(R.string.save), { store.saveName(number, saveName); showSave = false })
+            }
+        }
+    }
+}
+
+===== FILE: app/src/main/java/com/cyberos/nexuslauncher/drawer/MaxAppDrawer.kt =====
+package com.cyberos.nexuslauncher.drawer
+
+import androidx.compose.animation.rememberSplineBasedDecay
+import androidx.compose.animation.core.Animatable
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.Icon
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.cyberos.nexuslauncher.R
+import com.cyberos.nexuslauncher.data.AppIcons
+import com.cyberos.nexuslauncher.data.AppInfo
+import com.cyberos.nexuslauncher.data.rememberAppIcon
+import com.cyberos.nexuslauncher.gestures.AppDragGhost
+import com.cyberos.nexuslauncher.gestures.AppDragState
+import com.cyberos.nexuslauncher.gestures.DragTargetId
+import com.cyberos.nexuslauncher.gestures.TargetBubble
+import com.cyberos.nexuslauncher.gestures.appDragSource
+import com.cyberos.nexuslauncher.home.MaxHomeController
+import com.cyberos.nexuslauncher.ui.HackerText
+import com.cyberos.nexuslauncher.ui.Hx
+import kotlinx.coroutines.launch
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.roundToInt
+
+/**
+ * App drawer (swipe right-to-left on home).
+ *  - no wallpaper behind it
+ *  - the list stops exactly at the first / last app (no endless scrolling, no overscroll stretch)
+ *  - the arc is only slightly curved (change [curve], 0 = straight, 1 = more curved)
+ *  - only visible rows are composed and icons come from a cache, so scrolling stays smooth
+ *  - long press an app and drag it onto: edit icon / hide / lock (top) or Play Store / app info / uninstall (bottom)
+ */
+@Composable
+fun MaxAppDrawer(
+    controller: MaxHomeController,
+    apps: List<AppInfo>,
+    onClose: () -> Unit,
+    onSearch: () -> Unit,
+    modifier: Modifier = Modifier,
+    curve: Float = 0.5f,
+) {
+    val ctx = LocalContext.current
+    val store = controller.store
+    val drag = controller.drag
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+
+    val itemPx = with(density) { 84.dp.toPx() }
+    val padPx = with(density) { 72.dp.toPx() }
+    val bulgePx = with(density) { (46.dp * curve).toPx() }
+    val baseX = with(density) { 18.dp.toPx() }
+
+    var sortAz by remember { mutableStateOf(true) }
+    var showNames by remember { mutableStateOf(true) }
+    var viewportH by remember { mutableStateOf(0) }
+
+    val hidden = store.hidden.toSet()
+    val names = store.customNames.toMap()
+    val list = remember(apps, hidden, names, sortAz) {
+        val shown = apps.filter { it.pkg !in hidden }
+        if (sortAz) shown.sortedBy { (names[it.pkg] ?: it.label).lowercase() }
+        else shown.sortedByDescending { it.installTime }
+    }
+
+    LaunchedEffect(list) { AppIcons.preload(ctx, store, list.map { it.pkg }) }
+
+    // ---- scrolling: one clamped value, so it can never go past the first / last app ----
+    val scroll = remember { Animatable(0f) }
+    val contentH = list.size * itemPx + 2 * padPx
+    val minOffset = minOf(0f, viewportH - contentH)
+    LaunchedEffect(minOffset) {
+        scroll.updateBounds(minOffset, 0f)
+        scroll.snapTo(scroll.value.coerceIn(minOffset, 0f))
+    }
+    val decay = rememberSplineBasedDecay<Float>()
+    val dragScroll = rememberDraggableState { delta ->
+        scope.launch { scroll.snapTo((scroll.value + delta).coerceIn(minOffset, 0f)) }
+    }
+
+    val range by remember(list, viewportH) {
+        derivedStateOf {
+            if (list.isEmpty()) IntRange.EMPTY else {
+                val top = -scroll.value - padPx
+                val first = floor(top / itemPx).toInt().coerceIn(0, list.lastIndex)
+                val last = ceil((top + viewportH) / itemPx).toInt().coerceIn(first, list.lastIndex)
+                first..last
+            }
+        }
+    }
+
+    val firstIndexByLetter = remember(list, sortAz) {
+        val m = LinkedHashMap<Char, Int>()
+        if (sortAz) list.forEachIndexed { i, a -> m.putIfAbsent(letterOf(names[a.pkg] ?: a.label), i) }
+        m
+    }
+
+    Box(modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black)) {
+
+        // gentle arc on the left
+        Canvas(Modifier.align(Alignment.CenterStart).fillMaxHeight().width(120.dp)) {
+            val peak = (26.dp + 36.dp * curve).toPx()
+            val path = Path().apply {
+                moveTo(0f, size.height * 0.04f)
+                quadraticBezierTo(peak * 2f, size.height / 2f, 0f, size.height * 0.96f)
+            }
+            drawPath(path, Hx.cyan.copy(alpha = 0.22f), style = Stroke(9.dp.toPx()))
+            drawPath(path, Hx.cyan, style = Stroke(2.dp.toPx()))
+        }
+
+        // app list
+        Box(
+            Modifier.align(Alignment.CenterStart).fillMaxSize()
+                .padding(start = 96.dp, end = 34.dp)
+                .onSizeChanged { viewportH = it.height }
+                .draggable(
+                    state = dragScroll,
+                    orientation = Orientation.Vertical,
+                    onDragStarted = { scroll.stop() },
+                    onDragStopped = { v -> scroll.animateDecay(v, decay) },
+                )
+        ) {
+            for (i in range) {
+                val app = list.getOrNull(i) ?: continue
+                key(app.pkg) {
+                    val icon = rememberAppIcon(app.pkg)
+                    val label = names[app.pkg] ?: app.label
+                    Column(
+                        Modifier
+                            .offset {
+                                val y = padPx + i * itemPx + scroll.value
+                                val half = viewportH / 2f
+                                val dy = (y + itemPx / 2f) - half
+                                val k = (1f - (dy / half) * (dy / half)).coerceAtLeast(0f)
+                                IntOffset((baseX + bulgePx * k).roundToInt(), y.roundToInt())
+                            }
+                            .width(96.dp).height(84.dp)
+                            .appDragSource(drag, app.pkg, onDrop = { p, t -> controller.perform(p, t) }, onTap = { controller.launch(app.pkg) }),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        if (icon != null) Image(icon, null, Modifier.size(52.dp)) else Spacer(Modifier.size(52.dp))
+                        if (showNames) HackerText(label, Hx.green, 10.sp, maxLines = 1)
+                    }
+                }
+            }
+        }
+
+        // A-Z strip on the right
+        if (firstIndexByLetter.isNotEmpty()) {
+            val letters = firstIndexByLetter.keys.toList()
+            LetterStrip(
+                letters = letters,
+                onPick = { c ->
+                    val idx = firstIndexByLetter[c] ?: return@LetterStrip
+                    scope.launch { scroll.snapTo((-(idx * itemPx)).coerceIn(minOffset, 0f)) }
+                },
+                modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(0.8f).width(30.dp),
+            )
+        }
+
+        // left panel: normal controls, or the 6 drop zones while an app is held
+        if (drag.active) {
+            DragPanel(drag, Modifier.align(Alignment.CenterStart).fillMaxHeight().width(96.dp).padding(vertical = 40.dp))
+            HackerText(
+                (drag.hovered?.let { stringResource(it.labelRes) } ?: stringResource(R.string.act_release)).uppercase(),
+                Hx.cyan, 14.sp, bold = true,
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 28.dp),
+            )
+        } else {
+            val offsets = listOf(8.dp, 24.dp, 32.dp, 24.dp, 8.dp)
+            Column(
+                Modifier.align(Alignment.CenterStart).fillMaxHeight().width(96.dp).padding(vertical = 56.dp),
+                verticalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                Control("⤢", Modifier.offset(x = offsets[0])) { scope.launch { scroll.animateTo(0f) } }
+                Control("A", Modifier.offset(x = offsets[1])) { showNames = !showNames }
+                Box(
+                    Modifier.offset(x = offsets[2]).size(52.dp).clip(CircleShape).border(2.dp, Hx.cyan, CircleShape).clickable(onClick = onSearch),
+                    contentAlignment = Alignment.Center,
+                ) { Icon(Icons.Default.Search, null, tint = Hx.cyan) }
+                Control("↺", Modifier.offset(x = offsets[3])) { sortAz = false }
+                Control("AZ", Modifier.offset(x = offsets[4])) { sortAz = true }
+            }
+        }
+
+        HackerText(
+            "< HOME", Hx.cyan, 13.sp, bold = true,
+            modifier = Modifier.align(Alignment.TopStart).padding(16.dp).clickable(onClick = onClose),
+        )
+
+        AppDragGhost(drag)
+    }
+}
+
+private fun letterOf(label: String): Char =
+    label.firstOrNull()?.uppercaseChar()?.takeIf { it in 'A'..'Z' } ?: '#'
+
+@Composable
+private fun Control(text: String, modifier: Modifier, onClick: () -> Unit) {
+    Box(modifier.size(44.dp).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
+        HackerText(text, Hx.green, 17.sp, bold = true)
+    }
+}
+
+@Composable
+private fun DragPanel(drag: AppDragState, modifier: Modifier) {
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.SpaceEvenly) {
+        TargetBubble(DragTargetId.EDIT_ICON, Icons.Default.Edit, drag, Hx.cyan, size = 46.dp)
+        TargetBubble(DragTargetId.HIDE, Icons.Default.VisibilityOff, drag, Hx.cyan, size = 46.dp)
+        TargetBubble(DragTargetId.LOCK, Icons.Default.Lock, drag, Hx.cyan, size = 46.dp)
+        Spacer(Modifier.height(8.dp))
+        TargetBubble(DragTargetId.PLAY_STORE, Icons.Default.PlayArrow, drag, Hx.green, size = 46.dp)
+        TargetBubble(DragTargetId.APP_INFO, Icons.Default.Info, drag, Hx.green, size = 46.dp)
+        TargetBubble(DragTargetId.UNINSTALL, Icons.Default.Delete, drag, Hx.red, size = 46.dp)
+    }
+}
+
+@Composable
+private fun LetterStrip(letters: List<Char>, onPick: (Char) -> Unit, modifier: Modifier) {
+    var h by remember { mutableStateOf(1) }
+    fun pick(y: Float) {
+        val idx = (y / h * letters.size).toInt().coerceIn(0, letters.lastIndex)
+        onPick(letters[idx])
+    }
+    Column(
+        modifier
+            .onSizeChanged { h = it.height.coerceAtLeast(1) }
+            .pointerInput(letters) { detectTapGestures(onTap = { pick(it.y) }) }
+            .pointerInput(letters) { detectVerticalDragGestures { change, _ -> change.consume(); pick(change.position.y) } },
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.SpaceEvenly,
+    ) {
+        letters.forEach { HackerText(it.toString(), Hx.cyan, 10.sp) }
+    }
+}
+
+===== FILE: app/src/main/java/com/cyberos/nexuslauncher/gestures/AppDrag.kt =====
+package com.cyberos.nexuslauncher.gestures
+
+import android.os.SystemClock
+import androidx.annotation.StringRes
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Icon
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import com.cyberos.nexuslauncher.R
+import com.cyberos.nexuslauncher.data.rememberAppIcon
+import kotlin.math.roundToInt
+
+/** Every drop zone used by "long press an app, drag it onto an icon". */
+enum class DragTargetId(@StringRes val labelRes: Int) {
+    MENU_INFO(R.string.act_info),
+    REMOVE(R.string.act_remove),
+    EDIT_ICON(R.string.act_edit_icon),
+    HIDE(R.string.act_hide),
+    LOCK(R.string.act_lock),
+    PLAY_STORE(R.string.act_play_store),
+    APP_INFO(R.string.act_info),
+    UNINSTALL(R.string.act_uninstall),
+}
+
+@Stable
+class AppDragState {
+    var activePkg by mutableStateOf<String?>(null)
+        private set
+    var pointer by mutableStateOf(Offset.Zero)
+        private set
+    var hovered by mutableStateOf<DragTargetId?>(null)
+        private set
+
+    private val targets = HashMap<DragTargetId, Rect>()
+    private var lastEnd = 0L
+
+    val active: Boolean get() = activePkg != null
+    /** true for a moment after a drag ended, so the release is not treated as a tap */
+    val justEnded: Boolean get() = SystemClock.uptimeMillis() - lastEnd < 400
+
+    fun registerTarget(id: DragTargetId, rect: Rect) { targets[id] = rect }
+    fun unregisterTarget(id: DragTargetId) { targets.remove(id) }
+
+    fun start(pkg: String, at: Offset) { activePkg = pkg; pointer = at; hovered = hit(at) }
+    fun move(delta: Offset) { pointer += delta; hovered = hit(pointer) }
+
+    /** Ends the drag. Returns the app and the icon it was dropped on (null = dropped elsewhere). */
+    fun end(): Pair<String, DragTargetId?>? {
+        val p = activePkg ?: return null
+        val h = hovered
+        activePkg = null; hovered = null; lastEnd = SystemClock.uptimeMillis()
+        return p to h
+    }
+
+    fun cancel() { activePkg = null; hovered = null; lastEnd = SystemClock.uptimeMillis() }
+
+    private fun hit(p: Offset): DragTargetId? =
+        targets.entries.firstOrNull { it.value.inflate(16f).contains(p) }?.key
+}
+
+/** Tap = onTap, long press then drag = shows drop zones and calls onDrop when released. */
+fun Modifier.appDragSource(
+    state: AppDragState,
+    pkg: String,
+    onDrop: (String, DragTargetId?) -> Unit,
+    onTap: () -> Unit,
+): Modifier = composed {
+    val holder = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val drop by rememberUpdatedState(onDrop)
+    val tap by rememberUpdatedState(onTap)
+    this
+        .onGloballyPositioned { holder[0] = it }
+        .pointerInput(pkg) { detectTapGestures(onTap = { if (!state.justEnded) tap() }) }
+        .pointerInput(pkg) {
+            detectDragGesturesAfterLongPress(
+                onDragStart = { off -> state.start(pkg, holder[0]?.localToRoot(off) ?: off) },
+                onDrag = { change, amount -> change.consume(); state.move(amount) },
+                onDragEnd = { state.end()?.let { (p, t) -> drop(p, t) } },
+                onDragCancel = { state.cancel() },
+            )
+        }
+}
+
+/** Marks a composable as a drop zone. */
+fun Modifier.dragTarget(state: AppDragState, id: DragTargetId): Modifier = composed {
+    DisposableEffect(id) { onDispose { state.unregisterTarget(id) } }
+    onGloballyPositioned { state.registerTarget(id, it.boundsInRoot()) }
+}
+
+/** The app icon that follows the finger while dragging. Put it once, on top of everything. */
+@Composable
+fun AppDragGhost(state: AppDragState, modifier: Modifier = Modifier) {
+    var origin by remember { mutableStateOf(Offset.Zero) }
+    val density = LocalDensity.current
+    Box(modifier.fillMaxSize().onGloballyPositioned { origin = it.positionInRoot() }) {
+        val pkg = state.activePkg
+        if (pkg != null) {
+            val icon = rememberAppIcon(pkg)
+            val half = with(density) { 34.dp.toPx() }
+            Box(
+                Modifier
+                    .offset { IntOffset((state.pointer.x - origin.x - half).roundToInt(), (state.pointer.y - origin.y - half * 2.2f).roundToInt()) }
+                    .size(68.dp)
+                    .graphicsLayer { scaleX = 1.15f; scaleY = 1.15f; alpha = 0.95f }
+            ) {
+                icon?.let { Image(it, null, Modifier.fillMaxSize()) }
+            }
+        }
+    }
+}
+
+/** Round neon drop zone with an icon. Grows when the dragged app is above it. */
+@Composable
+fun TargetBubble(
+    id: DragTargetId,
+    icon: ImageVector,
+    state: AppDragState,
+    tint: Color,
+    modifier: Modifier = Modifier,
+    size: Dp = 58.dp,
+) {
+    val hot = state.hovered == id
+    val scale by animateFloatAsState(if (hot) 1.25f else 1f, label = "bubble")
+    Box(
+        modifier
+            .size(size)
+            .dragTarget(state, id)
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .clip(CircleShape)
+            .background(tint.copy(alpha = if (hot) 0.35f else 0.12f))
+            .border(2.dp, tint.copy(alpha = if (hot) 1f else 0.6f), CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, contentDescription = null, tint = tint)
+    }
+}
+
+===== FILE: app/src/main/java/com/cyberos/nexuslauncher/gestures/HomeGestures.kt =====
+package com.cyberos.nexuslauncher.gestures
+
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+
+/** Double tap on empty space = onDoubleTap, long press = onLongPress(position). Taps on children are not affected. */
+fun Modifier.homeTapGestures(onDoubleTap: () -> Unit, onLongPress: (Offset) -> Unit): Modifier = composed {
+    val dt by rememberUpdatedState(onDoubleTap)
+    val lp by rememberUpdatedState(onLongPress)
+    pointerInput(Unit) {
+        detectTapGestures(onDoubleTap = { dt() }, onLongPress = { lp(it) })
+    }
+}
+
+/**
+ * Very fast two-finger zoom in around the centre of the ring.
+ * Needs the fingers to spread by [minRatio] within [maxMillis] after the second finger lands.
+ * It only watches the touches (never consumes them), so every other gesture keeps working.
+ */
+fun Modifier.twoFingerZoomIn(
+    enabled: Boolean = true,
+    centerYFraction: Float = 0.47f,
+    radiusFraction: Float = 0.32f,
+    minRatio: Float = 1.35f,
+    maxMillis: Long = 450L,
+    onTrigger: () -> Unit,
+): Modifier = composed {
+    val cb by rememberUpdatedState(onTrigger)
+    pointerInput(enabled, centerYFraction, radiusFraction) {
+        if (!enabled) return@pointerInput
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            var startDist = 0f
+            var startTime = 0L
+            var fired = false
+            val c = Offset(size.width / 2f, size.height * centerYFraction)
+            val r = minOf(size.width, size.height) * radiusFraction
+            do {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val pts = event.changes.filter { it.pressed }
+                if (pts.size >= 2 && !fired) {
+                    val d = (pts[0].position - pts[1].position).getDistance()
+                    val mid = (pts[0].position + pts[1].position) / 2f
+                    val now = pts[0].uptimeMillis
+                    if (startDist == 0f) {
+                        startDist = d; startTime = now
+                    } else if (d / startDist >= minRatio) {
+                        if (now - startTime <= maxMillis && (mid - c).getDistance() <= r) {
+                            fired = true
+                            cb()
+                        } else {
+                            startDist = d; startTime = now
+                        }
+                    }
+                } else if (pts.size < 2) {
+                    startDist = 0f
+                }
+            } while (event.changes.any { it.pressed })
+        }
+    }
+}
+
+===== FILE: app/src/main/java/com/cyberos/nexuslauncher/home/HomeDialogs.kt =====
+package com.cyberos.nexuslauncher.home
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.Icon
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
+import com.cyberos.nexuslauncher.R
+import com.cyberos.nexuslauncher.data.AppInfo
+import com.cyberos.nexuslauncher.data.MaxStore
+import com.cyberos.nexuslauncher.data.RingSlot
+import com.cyberos.nexuslauncher.data.rememberAppIcon
+import com.cyberos.nexuslauncher.gestures.DragTargetId
+import com.cyberos.nexuslauncher.ui.HackerButton
+import com.cyberos.nexuslauncher.ui.HackerDialog
+import com.cyberos.nexuslauncher.ui.HackerField
+import com.cyberos.nexuslauncher.ui.HackerPanel
+import com.cyberos.nexuslauncher.ui.HackerText
+import com.cyberos.nexuslauncher.ui.Hx
+import kotlin.math.roundToInt
+
+/** Small popup shown when the home screen is long pressed. */
+@Composable
+fun HomeLongPressMenu(
+    anchor: androidx.compose.ui.geometry.Offset,
+    onDismiss: () -> Unit,
+    onSettings: () -> Unit,
+    onAddApps: () -> Unit,
+    onCreateFolder: () -> Unit,
+) {
+    val cfg = LocalConfiguration.current
+    val density = LocalDensity.current
+    val w = with(density) { 230.dp.toPx() }
+    val h = with(density) { 190.dp.toPx() }
+    val sw = with(density) { cfg.screenWidthDp.dp.toPx() }
+    val sh = with(density) { cfg.screenHeightDp.dp.toPx() }
+    val x = (anchor.x - w / 2).coerceIn(12f, sw - w - 12f)
+    val y = (anchor.y - h - 24f).let { if (it < 40f) anchor.y + 24f else it }.coerceIn(40f, sh - h - 40f)
+
+    Popup(
+        offset = IntOffset(x.roundToInt(), y.roundToInt()),
+        onDismissRequest = onDismiss,
+        properties = PopupProperties(focusable = true),
+    ) {
+        HackerPanel(Modifier.width(230.dp)) {
+            Column(Modifier.padding(vertical = 8.dp)) {
+                HackerText("> MAX://MENU", Hx.dim, 11.sp, modifier = Modifier.padding(start = 14.dp, bottom = 4.dp))
+                MenuRow("1", Icons.Default.Settings, stringResource(R.string.home_settings)) { onDismiss(); onSettings() }
+                MenuRow("2", Icons.Default.Add, stringResource(R.string.home_add_apps)) { onDismiss(); onAddApps() }
+                MenuRow("3", Icons.Default.Add, stringResource(R.string.home_create_folder)) { onDismiss(); onCreateFolder() }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MenuRow(n: String, icon: ImageVector, text: String, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        HackerText("$n //", Hx.dim, 12.sp)
+        Spacer(Modifier.width(8.dp))
+        Icon(icon, null, tint = Hx.green, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(10.dp))
+        HackerText(text.uppercase(), Hx.green, 13.sp, bold = true)
+    }
+}
+
+/** Multi select list of apps (used by Add apps, Create folder, Hidden vault). */
+@Composable
+fun AppPickerList(
+    apps: List<AppInfo>,
+    store: MaxStore,
+    selected: MutableList<String>,
+    modifier: Modifier = Modifier,
+) {
+    LazyColumn(modifier.heightIn(max = 360.dp)) {
+        items(apps, key = { it.pkg }) { app ->
+            val on = app.pkg in selected
+            Row(
+                Modifier.fillMaxWidth()
+                    .clickable { if (on) selected.remove(app.pkg) else selected.add(app.pkg) }
+                    .padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val icon = rememberAppIcon(app.pkg)
+                icon?.let { Image(it, null, Modifier.size(36.dp)) } ?: Spacer(Modifier.size(36.dp))
+                Spacer(Modifier.width(12.dp))
+                HackerText(store.label(app.pkg, app.label), Hx.green, 13.sp, modifier = Modifier.weight(1f), maxLines = 1)
+                HackerText(if (on) "[x]" else "[ ]", if (on) Hx.cyan else Hx.dim, 14.sp, bold = true)
+            }
+        }
+    }
+}
+
+@Composable
+fun AppPickerDialog(
+    title: String,
+    apps: List<AppInfo>,
+    store: MaxStore,
+    withName: Boolean = false,
+    onDismiss: () -> Unit,
+    onConfirm: (name: String, pkgs: List<String>) -> Unit,
+) {
+    val selected = remember { mutableStateListOf<String>() }
+    var name by remember { mutableStateOf("") }
+    HackerDialog(onDismiss, title) {
+        if (withName) {
+            HackerField(name, { name = it }, stringResource(R.string.folder_name))
+            Spacer(Modifier.height(10.dp))
+        }
+        HackerText(stringResource(R.string.select_apps).uppercase() + " [${selected.size}]", Hx.dim, 11.sp)
+        Spacer(Modifier.height(6.dp))
+        AppPickerList(apps, store, selected)
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            HackerButton(stringResource(R.string.cancel), onDismiss, Hx.dim)
+            HackerButton(stringResource(R.string.create), { onConfirm(name, selected.toList()); onDismiss() })
+        }
+    }
+}
+
+/** Opens when a folder in the ring is tapped. Tap = launch, long press = take the app out of the folder. */
+@Composable
+fun FolderDialog(
+    folder: RingSlot.Folder,
+    store: MaxStore,
+    apps: List<AppInfo>,
+    onLaunch: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    HackerDialog(onDismiss, folder.name) {
+        LazyVerticalGrid(GridCells.Fixed(4), Modifier.heightIn(max = 320.dp)) {
+            items(folder.pkgs, key = { it }) { pkg ->
+                val label = store.label(pkg, apps.firstOrNull { it.pkg == pkg }?.label ?: pkg)
+                Column(
+                    Modifier.padding(6.dp).pointerInput(pkg) {
+                        detectTapGestures(
+                            onTap = { onDismiss(); onLaunch(pkg) },
+                            onLongPress = { store.removeFromFolder(folder.id, pkg) },
+                        )
+                    },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    val icon = rememberAppIcon(pkg)
+                    icon?.let { Image(it, null, Modifier.size(44.dp)) } ?: Spacer(Modifier.size(44.dp))
+                    HackerText(label, Hx.green, 10.sp, maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+/** The menu from the screenshot: app on top, 3 big actions, then info / Play Store / uninstall. */
+@Composable
+fun AppActionsDialog(
+    pkg: String,
+    label: String,
+    locked: Boolean,
+    onAction: (DragTargetId) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        HackerPanel(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(18.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                val icon = rememberAppIcon(pkg)
+                icon?.let { Image(it, null, Modifier.size(56.dp)) } ?: Spacer(Modifier.size(56.dp))
+                Spacer(Modifier.height(6.dp))
+                HackerText(label.uppercase(), Hx.green, 15.sp, bold = true)
+                Spacer(Modifier.height(18.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    BigAction(Icons.Default.Edit, stringResource(R.string.act_edit_icon)) { onDismiss(); onAction(DragTargetId.EDIT_ICON) }
+                    BigAction(Icons.Default.VisibilityOff, stringResource(R.string.act_hide)) { onDismiss(); onAction(DragTargetId.HIDE) }
+                    BigAction(Icons.Default.Lock, stringResource(if (locked) R.string.act_unlock else R.string.act_lock)) { onDismiss(); onAction(DragTargetId.LOCK) }
+                }
+                Spacer(Modifier.height(14.dp))
+                ListAction(Icons.Default.Info, stringResource(R.string.act_info)) { onDismiss(); onAction(DragTargetId.APP_INFO) }
+                ListAction(Icons.Default.PlayArrow, stringResource(R.string.act_play_store)) { onDismiss(); onAction(DragTargetId.PLAY_STORE) }
+                ListAction(Icons.Default.Delete, stringResource(R.string.act_uninstall), Hx.red) { onDismiss(); onAction(DragTargetId.UNINSTALL) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BigAction(icon: ImageVector, text: String, onClick: () -> Unit) {
+    Column(Modifier.width(92.dp).clickable(onClick = onClick), horizontalAlignment = Alignment.CenterHorizontally) {
+        Icon(icon, null, tint = Hx.cyan, modifier = Modifier.size(30.dp))
+        Spacer(Modifier.height(6.dp))
+        HackerText(text.uppercase(), Hx.cyan, 10.sp, bold = true)
+    }
+}
+
+@Composable
+private fun ListAction(icon: ImageVector, text: String, tint: androidx.compose.ui.graphics.Color = Hx.green, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 12.dp, horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = tint, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(14.dp))
+        HackerText(text.uppercase(), tint, 13.sp, bold = true)
+    }
+}
+
+/** Change the name and the logo of one app inside MAX (the real app is not touched). */
+@Composable
+fun EditAppDialog(pkg: String, defaultLabel: String, store: MaxStore, onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    var name by remember { mutableStateOf(store.label(pkg, defaultLabel)) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            runCatching {
+                val src = ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                if (src != null) {
+                    val s = minOf(src.width, src.height)
+                    val sq = Bitmap.createBitmap(src, (src.width - s) / 2, (src.height - s) / 2, s, s)
+                    store.saveIcon(pkg, Bitmap.createScaledBitmap(sq, 192, 192, true))
+                }
+            }
+        }
+    }
+    HackerDialog(onDismiss, stringResource(R.string.act_edit_icon)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            val icon = rememberAppIcon(pkg)
+            icon?.let { Image(it, null, Modifier.size(56.dp)) } ?: Spacer(Modifier.size(56.dp))
+            Spacer(Modifier.width(12.dp))
+            HackerButton(stringResource(R.string.pick_image), { picker.launch("image/*") }, Hx.cyan)
+        }
+        Spacer(Modifier.height(10.dp))
+        HackerField(name, { name = it }, stringResource(R.string.app_name_label))
+        Spacer(Modifier.height(12.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            HackerButton(stringResource(R.string.reset), {
+                store.resetIcon(pkg); store.setName(pkg, null); onDismiss()
+            }, Hx.amber)
+            HackerButton(stringResource(R.string.cancel), onDismiss, Hx.dim)
+            HackerButton(stringResource(R.string.save), {
+                store.setName(pkg, name.takeIf { it.isNotBlank() && it != defaultLabel })
+                onDismiss()
+            })
+        }
+    }
+}
+
+===== FILE: app/src/main/java/com/cyberos/nexuslauncher/home/MaxHome.kt =====
+package com.cyberos.nexuslauncher.home
+
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import android.widget.Toast
+import androidx.annotation.StringRes
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material3.Icon
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.cyberos.nexuslauncher.R
+import com.cyberos.nexuslauncher.data.AppInfo
+import com.cyberos.nexuslauncher.data.AppRepository
+import com.cyberos.nexuslauncher.data.MaxStore
+import com.cyberos.nexuslauncher.data.RingSlot
+import com.cyberos.nexuslauncher.data.rememberAppIcon
+import com.cyberos.nexuslauncher.data.rememberInstalledApps
+import com.cyberos.nexuslauncher.dialer.HackerDialerScreen
+import com.cyberos.nexuslauncher.gestures.AppDragGhost
+import com.cyberos.nexuslauncher.gestures.AppDragState
+import com.cyberos.nexuslauncher.gestures.DragTargetId
+import com.cyberos.nexuslauncher.gestures.TargetBubble
+import com.cyberos.nexuslauncher.gestures.appDragSource
+import com.cyberos.nexuslauncher.gestures.homeTapGestures
+import com.cyberos.nexuslauncher.gestures.twoFingerZoomIn
+import com.cyberos.nexuslauncher.lock.AppLockGate
+import com.cyberos.nexuslauncher.service.ScreenLocker
+import com.cyberos.nexuslauncher.ui.HackerText
+import com.cyberos.nexuslauncher.ui.Hx
+import com.cyberos.nexuslauncher.vault.HiddenNotesScreen
+import com.cyberos.nexuslauncher.vault.HiddenVaultScreen
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+enum class HomeMode { RING, SWITCH }
+enum class MaxScreen { NONE, VAULT, NOTES, DIALER }
+
+/** Holds the state of all home screen features. Create it once with rememberMaxHome(). */
+@Stable
+class MaxHomeController(ctx: Context) {
+    private val app = ctx.applicationContext
+    val store: MaxStore = MaxStore.get(app)
+    val drag = AppDragState()
+
+    var screen by mutableStateOf(MaxScreen.NONE)
+    var popupAt by mutableStateOf<Offset?>(null)
+    var showAddApps by mutableStateOf(false)
+    var showCreateFolder by mutableStateOf(false)
+    var openFolderId by mutableStateOf<String?>(null)
+    var actionsFor by mutableStateOf<String?>(null)
+    var editFor by mutableStateOf<String?>(null)
+    var pendingLaunch by mutableStateOf<String?>(null)
+
+    /** Launches an app. Locked apps ask for fingerprint / PIN first. */
+    fun launch(pkg: String) {
+        if (store.isLocked(pkg) && store.hasPin) pendingLaunch = pkg else AppRepository.launch(app, pkg)
+    }
+
+    /** Call this when a slot of the orbit ring is tapped. */
+    fun onSlotClick(slot: RingSlot) {
+        when (slot) {
+            is RingSlot.App -> launch(slot.pkg)
+            is RingSlot.Folder -> openFolderId = slot.id
+            is RingSlot.Special -> if (slot.id == "dialer") screen = MaxScreen.DIALER
+        }
+    }
+
+    /** Put this on every app icon of the orbit ring: tap launches, long press + drag shows the (i) and remove zones. */
+    fun ringAppModifier(pkg: String): Modifier =
+        Modifier.appDragSource(drag, pkg, onDrop = { p, t -> onOrbitDrop(p, t) }, onTap = { launch(pkg) })
+
+    private fun onOrbitDrop(pkg: String, target: DragTargetId?) {
+        when (target) {
+            DragTargetId.MENU_INFO -> actionsFor = pkg
+            DragTargetId.REMOVE -> store.removeApp(pkg)
+            else -> Unit
+        }
+    }
+
+    /** Runs one of the app actions (used by the drawer drop zones and the actions menu). */
+    fun perform(pkg: String, target: DragTargetId?) {
+        when (target) {
+            DragTargetId.EDIT_ICON -> editFor = pkg
+            DragTargetId.HIDE -> { store.hide(pkg); store.removeApp(pkg) }
+            DragTargetId.LOCK -> when {
+                store.isLocked(pkg) -> store.unlockApp(pkg)
+                !store.hasPin -> toast(R.string.lock_need_pin)
+                else -> store.lockApp(pkg)
+            }
+            DragTargetId.PLAY_STORE -> openPlayStore(pkg)
+            DragTargetId.APP_INFO -> start(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$pkg")))
+            DragTargetId.UNINSTALL -> start(Intent(Intent.ACTION_DELETE, Uri.parse("package:$pkg")))
+            DragTargetId.MENU_INFO -> actionsFor = pkg
+            DragTargetId.REMOVE -> store.removeApp(pkg)
+            null -> Unit
+        }
+    }
+
+    private fun openPlayStore(pkg: String) {
+        try { start(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$pkg"))) }
+        catch (e: ActivityNotFoundException) { start(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=$pkg"))) }
+    }
+
+    private fun start(i: Intent) {
+        runCatching { app.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+    }
+
+    fun toast(@StringRes res: Int) { Toast.makeText(app, app.getString(res), Toast.LENGTH_SHORT).show() }
+}
+
+@Composable
+fun rememberMaxHome(): MaxHomeController {
+    val ctx = LocalContext.current.applicationContext
+    return remember { MaxHomeController(ctx) }
+}
+
+/**
+ * Wrap your home screen with this. It adds:
+ *  - double tap = lock screen, long press = MAX menu, two finger zoom in at the ring centre = hidden vault / notes
+ *  - drag zones (i + remove) in the ring centre, the dragged icon, all dialogs, app lock screen, dialer
+ */
+@Composable
+fun MaxHomeLayer(
+    controller: MaxHomeController,
+    homeMode: HomeMode,
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier,
+    centerYFraction: Float = 0.47f,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val ctx = LocalContext.current
+    val store = controller.store
+    val scope = rememberCoroutineScope()
+    val apps = rememberInstalledApps()
+
+    Box(
+        modifier.fillMaxSize()
+            .homeTapGestures(
+                onDoubleTap = { if (store.doubleTapLock) ScreenLocker.lock(ctx) },
+                onLongPress = { pos ->
+                    // wait a moment: if the press was on an app, the app drag starts instead of the menu
+                    scope.launch {
+                        delay(80)
+                        if (!controller.drag.active && !controller.drag.justEnded) controller.popupAt = pos
+                    }
+                },
+            )
+            .twoFingerZoomIn(centerYFraction = centerYFraction) {
+                controller.screen = if (homeMode == HomeMode.RING) MaxScreen.VAULT else MaxScreen.NOTES
+            }
+    ) {
+        content()
+        OrbitDragTargets(controller.drag, Modifier.align(BiasAlignment(0f, centerYFraction * 2f - 1f)))
+        AppDragGhost(controller.drag)
+        MaxOverlays(controller, apps, onOpenSettings)
+    }
+}
+
+/** The two drop zones that appear in the middle of the ring while an app is held. */
+@Composable
+fun OrbitDragTargets(state: AppDragState, modifier: Modifier = Modifier) {
+    if (!state.active) return
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        HackerText(
+            (state.hovered?.let { stringResource(it.labelRes) } ?: stringResource(R.string.act_release)).uppercase(),
+            Hx.cyan, 12.sp, bold = true,
+        )
+        Spacer(Modifier.size(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(36.dp)) {
+            TargetBubble(DragTargetId.MENU_INFO, Icons.Default.Info, state, Hx.cyan)
+            TargetBubble(DragTargetId.REMOVE, Icons.Default.Delete, state, Hx.red)
+        }
+    }
+}
+
+@Composable
+private fun MaxOverlays(c: MaxHomeController, apps: List<AppInfo>, onOpenSettings: () -> Unit) {
+    val ctx = LocalContext.current
+    val store = c.store
+    val hiddenSet = store.hidden.toSet()
+    val visible = apps.filter { it.pkg !in hiddenSet }
+    fun nameOf(pkg: String) = store.label(pkg, apps.firstOrNull { it.pkg == pkg }?.label ?: pkg)
+
+    c.popupAt?.let {
+        HomeLongPressMenu(
+            anchor = it,
+            onDismiss = { c.popupAt = null },
+            onSettings = onOpenSettings,
+            onAddApps = { c.showAddApps = true },
+            onCreateFolder = { c.showCreateFolder = true },
+        )
+    }
+    if (c.showAddApps) {
+        AppPickerDialog(stringResource(R.string.home_add_apps), visible, store,
+            onDismiss = { c.showAddApps = false }, onConfirm = { _, pkgs -> store.addApps(pkgs) })
+    }
+    if (c.showCreateFolder) {
+        AppPickerDialog(stringResource(R.string.home_create_folder), visible, store, withName = true,
+            onDismiss = { c.showCreateFolder = false }, onConfirm = { name, pkgs -> store.createFolder(name, pkgs) })
+    }
+    c.openFolderId?.let { id ->
+        (store.ring.firstOrNull { it is RingSlot.Folder && it.id == id } as? RingSlot.Folder)?.let { f ->
+            FolderDialog(f, store, apps, onLaunch = { c.launch(it) }, onDismiss = { c.openFolderId = null })
+        }
+    }
+    c.actionsFor?.let { pkg ->
+        AppActionsDialog(pkg, nameOf(pkg), store.isLocked(pkg), onAction = { c.perform(pkg, it) }, onDismiss = { c.actionsFor = null })
+    }
+    c.editFor?.let { pkg ->
+        EditAppDialog(pkg, apps.firstOrNull { it.pkg == pkg }?.label ?: pkg, store, onDismiss = { c.editFor = null })
+    }
+    c.pendingLaunch?.let { pkg ->
+        AppLockGate(nameOf(pkg), store,
+            onSuccess = { c.pendingLaunch = null; AppRepository.launch(ctx, pkg) },
+            onCancel = { c.pendingLaunch = null })
+    }
+    when (c.screen) {
+        MaxScreen.VAULT -> HiddenVaultScreen(c, apps, onClose = { c.screen = MaxScreen.NONE })
+        MaxScreen.NOTES -> HiddenNotesScreen(c, onClose = { c.screen = MaxScreen.NONE })
+        MaxScreen.DIALER -> HackerDialerScreen(c, onClose = { c.screen = MaxScreen.NONE })
+        MaxScreen.NONE -> Unit
+    }
+}
+
+/** Icon for one orbit ring slot: app icon, folder (mini grid) or the dialer. */
+@Composable
+fun RingSlotIcon(slot: RingSlot, size: Dp, modifier: Modifier = Modifier) {
+    when (slot) {
+        is RingSlot.App -> {
+            val icon = rememberAppIcon(slot.pkg)
+            if (icon != null) Image(icon, null, modifier.size(size)) else Spacer(modifier.size(size))
+        }
+        is RingSlot.Folder -> Box(
+            modifier.size(size).clip(CircleShape).background(Hx.panel).border(1.5.dp, Hx.cyan, CircleShape).padding(size / 7),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                slot.pkgs.take(4).chunked(2).forEach { row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        row.forEach { p ->
+                            val ic = rememberAppIcon(p)
+                            if (ic != null) Image(ic, null, Modifier.size(size / 2.8f)) else Spacer(Modifier.size(size / 2.8f))
+                        }
+                    }
+                }
+            }
+        }
+        is RingSlot.Special -> Box(
+            modifier.size(size).clip(CircleShape).background(Hx.panel).border(1.5.dp, Hx.green, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) { Icon(Icons.Default.Call, null, tint = Hx.green, modifier = Modifier.padding(size / 4).size(size / 2)) }
+    }
+}
+
+===== FILE: app/src/main/java/com/cyberos/nexuslauncher/i18n/FontManager.kt =====
+package com.cyberos.nexuslauncher.i18n
+
+import android.content.Context
+import androidx.compose.material3.Typography
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
+import com.cyberos.nexuslauncher.data.MaxStore
+import com.cyberos.nexuslauncher.ui.LocalLauncherFont
+
+class LauncherFont(val id: String, val label: String, val family: FontFamily)
+
+/**
+ * Font list for Settings > Font style.
+ * System fonts are always available. To add hacker fonts, drop the .ttf into res/font/ with one of
+ * the file names below (lowercase) and it appears in the list automatically.
+ */
+object FontCatalog {
+    private val bundled = listOf(
+        "share_tech_mono" to "Share Tech Mono",
+        "orbitron" to "Orbitron",
+        "rajdhani" to "Rajdhani",
+        "audiowide" to "Audiowide",
+        "vt323" to "VT323",
+        "press_start_2p" to "Press Start 2P",
+        "jetbrains_mono" to "JetBrains Mono",
+        "fira_code" to "Fira Code",
+    )
+
+    fun all(ctx: Context): List<LauncherFont> {
+        val list = mutableListOf(
+            LauncherFont("system_mono", "System Mono", FontFamily.Monospace),
+            LauncherFont("system_default", "System Default", FontFamily.Default),
+            LauncherFont("system_sans", "System Sans", FontFamily.SansSerif),
+            LauncherFont("system_serif", "System Serif", FontFamily.Serif),
+            LauncherFont("system_cursive", "System Cursive", FontFamily.Cursive),
+        )
+        bundled.forEach { (res, label) ->
+            val id = ctx.resources.getIdentifier(res, "font", ctx.packageName)
+            if (id != 0) list.add(LauncherFont(res, label, FontFamily(Font(id))))
+        }
+        return list
+    }
+
+    fun find(ctx: Context, id: String): LauncherFont = all(ctx).firstOrNull { it.id == id } ?: all(ctx).first()
+}
+
+fun Typography.withFamily(f: FontFamily) = copy(
+    displayLarge = displayLarge.copy(fontFamily = f), displayMedium = displayMedium.copy(fontFamily = f),
+    displaySmall = displaySmall.copy(fontFamily = f), headlineLarge = headlineLarge.copy(fontFamily = f),
+    headlineMedium = headlineMedium.copy(fontFamily = f), headlineSmall = headlineSmall.copy(fontFamily = f),
+    titleLarge = titleLarge.copy(fontFamily = f), titleMedium = titleMedium.copy(fontFamily = f),
+    titleSmall = titleSmall.copy(fontFamily = f), bodyLarge = bodyLarge.copy(fontFamily = f),
+    bodyMedium = bodyMedium.copy(fontFamily = f), bodySmall = bodySmall.copy(fontFamily = f),
+    labelLarge = labelLarge.copy(fontFamily = f), labelMedium = labelMedium.copy(fontFamily = f),
+    labelSmall = labelSmall.copy(fontFamily = f),
+)
+
+/** Wrap your whole launcher UI (inside your MaterialTheme) so the chosen font applies everywhere. */
+@Composable
+fun LauncherFontProvider(ctx: Context, store: MaxStore, content: @Composable () -> Unit) {
+    val family = FontCatalog.find(ctx, store.fontId).family
+    CompositionLocalProvider(LocalLauncherFont provides family) {
+        MaterialTheme(typography = MaterialTheme.typography.withFamily(family), content = content)
+    }
+}
+
+===== FILE: app/src/main/java/com/cyberos/nexuslauncher/i18n/LanguageManager.kt =====
+package com.cyberos.nexuslauncher.i18n
+
+import android.app.Activity
+import android.content.Context
+import android.content.res.Configuration
+import com.cyberos.nexuslauncher.data.MaxStore
+import java.util.Locale
+
+data class Language(val tag: String, val native: String)
+
+/**
+ * In-app language picker (offline, hand translated).
+ * 1) In MainActivity:  override fun attachBaseContext(base: Context) = super.attachBaseContext(LanguageManager.wrap(base))
+ * 2) Language screen calls LanguageManager.apply(activity, tag) which saves and recreates the activity.
+ */
+object LanguageManager {
+    val all = listOf(
+        Language("en", "English"), Language("bn", "বাংলা"), Language("hi", "हिन्दी"),
+        Language("ar", "العربية"), Language("es", "Español"), Language("fr", "Français"),
+        Language("de", "Deutsch"), Language("pt", "Português"), Language("ru", "Русский"),
+        Language("zh", "中文"), Language("ja", "日本語"), Language("ko", "한국어"),
+        Language("tr", "Türkçe"), Language("id", "Bahasa Indonesia"), Language("ur", "اردو"),
+        Language("it", "Italiano"),
+    )
+
+    private fun savedTag(ctx: Context): String? =
+        ctx.getSharedPreferences(MaxStore.PREFS, Context.MODE_PRIVATE).getString("lang", null)
+
+    fun current(ctx: Context): Language = all.firstOrNull { it.tag == savedTag(ctx) } ?: all.first()
+
+    fun wrap(base: Context): Context {
+        val tag = savedTag(base) ?: return base
+        val locale = Locale.forLanguageTag(tag)
+        Locale.setDefault(locale)
+        val cfg = Configuration(base.resources.configuration)
+        cfg.setLocale(locale)
+        cfg.setLayoutDirection(locale)
+        return base.createConfigurationContext(cfg)
+    }
+
+    fun apply(activity: Activity, tag: String) {
+        activity.getSharedPreferences(MaxStore.PREFS, Context.MODE_PRIVATE).edit().putString("lang", tag).apply()
+        activity.recreate()
+    }
+}
+
+===== FILE: app/src/main/java/com/cyberos/nexuslauncher/lock/AppLockGate.kt =====
+package com.cyberos.nexuslauncher.lock
+
+import android.content.Context
+import android.content.ContextWrapper
+import androidx.activity.compose.BackHandler
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Dialpad
+import androidx.compose.material.icons.filled.Fingerprint
+import androidx.compose.material3.Icon
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import com.cyberos.nexuslauncher.R
+import com.cyberos.nexuslauncher.data.MaxStore
+import com.cyberos.nexuslauncher.ui.HackerText
+import com.cyberos.nexuslauncher.ui.Hx
+import com.cyberos.nexuslauncher.ui.hackerBackground
+import kotlin.math.roundToInt
+
+fun Context.findFragmentActivity(): FragmentActivity? {
+    var c: Context = this
+    while (c is ContextWrapper) {
+        if (c is FragmentActivity) return c
+        c = c.baseContext
+    }
+    return null
+}
+
+private const val AUTH = BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.BIOMETRIC_WEAK
+
+fun canUseBiometric(ctx: Context): Boolean =
+    BiometricManager.from(ctx).canAuthenticate(AUTH) == BiometricManager.BIOMETRIC_SUCCESS
+
+/**
+ * Full screen lock screen. Fingerprint first (if enabled), icon below it switches to the 4 digit PIN pad.
+ * MainActivity must extend FragmentActivity (or AppCompatActivity) for the system fingerprint prompt.
+ */
+@Composable
+fun AppLockGate(title: String, store: MaxStore, onSuccess: () -> Unit, onCancel: () -> Unit) {
+    val ctx = LocalContext.current
+    val activity = remember { ctx.findFragmentActivity() }
+    val bioOk = remember { activity != null && store.fingerprintLock && canUseBiometric(ctx) }
+    var pinMode by remember { mutableStateOf(!bioOk) }
+    var errorTick by remember { mutableStateOf(0) }
+    var denied by remember { mutableStateOf(false) }
+    val usePinLabel = stringResource(R.string.lock_use_pin)
+    val promptTitle = stringResource(R.string.lock_touch)
+
+    BackHandler(onBack = onCancel)
+
+    fun startPrompt() {
+        val act = activity ?: return
+        val prompt = BiometricPrompt(act, ContextCompat.getMainExecutor(ctx), object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) { onSuccess() }
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) { pinMode = true }
+        })
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(promptTitle).setSubtitle(title)
+            .setNegativeButtonText(usePinLabel)
+            .setAllowedAuthenticators(AUTH)
+            .build()
+        prompt.authenticate(info)
+    }
+
+    LaunchedEffect(pinMode) { if (!pinMode && bioOk) startPrompt() }
+
+    Box(
+        Modifier.fillMaxSize().hackerBackground()
+            .pointerInput(Unit) { detectTapGestures { } }
+    ) {
+        Icon(
+            Icons.Default.Close, null, tint = Hx.dim,
+            modifier = Modifier.align(Alignment.TopEnd).padding(20.dp).size(28.dp).clickable(onClick = onCancel),
+        )
+        Column(
+            Modifier.fillMaxSize().padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            HackerText("// ACCESS CONTROL", Hx.dim, 12.sp)
+            HackerText(stringResource(R.string.lock_required).uppercase(), Hx.cyan, 16.sp, bold = true)
+            Spacer(Modifier.height(6.dp))
+            HackerText(title, Hx.green, 22.sp, bold = true)
+            Spacer(Modifier.height(36.dp))
+
+            if (!pinMode) {
+                ScanningFingerprint(onClick = { startPrompt() })
+                Spacer(Modifier.height(14.dp))
+                HackerText(stringResource(R.string.lock_touch).uppercase(), Hx.dim, 12.sp)
+                Spacer(Modifier.height(30.dp))
+                RoundIconButton(Icons.Default.Dialpad, stringResource(R.string.lock_use_pin)) { pinMode = true }
+            } else {
+                HackerText(stringResource(R.string.lock_enter_pin).uppercase(), Hx.dim, 12.sp)
+                Spacer(Modifier.height(14.dp))
+                PinPad(errorTick = errorTick, onComplete = { pin ->
+                    if (store.checkPin(pin)) onSuccess() else { denied = true; errorTick++ }
+                })
+                if (denied) {
+                    Spacer(Modifier.height(8.dp))
+                    HackerText(stringResource(R.string.lock_denied).uppercase(), Hx.red, 12.sp, bold = true)
+                }
+                if (bioOk) {
+                    Spacer(Modifier.height(18.dp))
+                    RoundIconButton(Icons.Default.Fingerprint, stringResource(R.string.lock_use_finger)) { pinMode = false }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RoundIconButton(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, onClick: () -> Unit) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(
+            Modifier.size(52.dp).clip(CircleShape).border(1.5.dp, Hx.cyan, CircleShape).clickable(onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) { Icon(icon, null, tint = Hx.cyan) }
+        Spacer(Modifier.height(4.dp))
+        HackerText(label.uppercase(), Hx.cyan, 10.sp)
+    }
+}
+
+@Composable
+private fun ScanningFingerprint(onClick: () -> Unit) {
+    val t = rememberInfiniteTransition(label = "scan")
+    val y by t.animateFloat(0f, 1f, infiniteRepeatable(tween(1400, easing = LinearEasing), RepeatMode.Reverse), label = "scanY")
+    Box(
+        Modifier.size(130.dp).clip(CircleShape).border(2.dp, Hx.green, CircleShape).clickable(onClick = onClick)
+            .drawBehind {
+                val ly = size.height * y
+                drawLine(Hx.green, Offset(0f, ly), Offset(size.width, ly), 3.dp.toPx())
+            },
+        contentAlignment = Alignment.Center,
+    ) { Icon(Icons.Default.Fingerprint, null, tint = Hx.green, modifier = Modifier.size(84.dp)) }
+}
+
+/** 4 digit keypad with dots. Calls onComplete(pin) when 4 digits are entered, then clears itself. */
+@Composable
+fun PinPad(errorTick: Int, onComplete: (String) -> Unit, modifier: Modifier = Modifier) {
+    var pin by remember { mutableStateOf("") }
+    val shake = remember { Animatable(0f) }
+    LaunchedEffect(errorTick) {
+        if (errorTick > 0) {
+            repeat(3) { shake.animateTo(14f, tween(40)); shake.animateTo(-14f, tween(40)) }
+            shake.animateTo(0f, tween(40))
+        }
+    }
+
+    fun press(d: String) {
+        if (pin.length >= 4) return
+        pin += d
+        if (pin.length == 4) { val done = pin; pin = ""; onComplete(done) }
+    }
+
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(
+            Modifier.offset { IntOffset(shake.value.roundToInt(), 0) },
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            repeat(4) { i ->
+                Box(
+                    Modifier.size(16.dp).clip(CircleShape)
+                        .background(if (i < pin.length) Hx.green else Color0)
+                        .border(1.5.dp, Hx.green, CircleShape)
+                )
+            }
+        }
+        Spacer(Modifier.height(22.dp))
+        listOf(listOf("1", "2", "3"), listOf("4", "5", "6"), listOf("7", "8", "9"), listOf("", "0", "<")).forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                row.forEach { k ->
+                    Box(
+                        Modifier.padding(vertical = 7.dp).size(64.dp)
+                            .then(
+                                if (k.isEmpty()) Modifier
+                                else Modifier.clip(CircleShape).border(1.dp, Hx.green.copy(alpha = 0.5f), CircleShape)
+                                    .clickable { if (k == "<") pin = pin.dropLast(1) else press(k) }
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) { if (k.isNotEmpty()) HackerText(if (k == "<") "⌫" else k, Hx.green, 22.sp, bold = true) }
+                }
+            }
+        }
+    }
+}
+
+private val Color0 = androidx.compose.ui.graphics.Color.Transparent
+
+===== FILE: app/src/main/java/com/cyberos/nexuslauncher/service/MaxAccessibilityService.kt =====
+package com.cyberos.nexuslauncher.service
+
+import android.accessibilityservice.AccessibilityService
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
+import android.view.accessibility.AccessibilityEvent
+
+/** Only used for GLOBAL_ACTION_LOCK_SCREEN (double tap to lock). It does not read any screen content. */
+class MaxAccessibilityService : AccessibilityService() {
+    override fun onServiceConnected() { instance = this }
+    override fun onUnbind(intent: Intent?): Boolean { instance = null; return super.onUnbind(intent) }
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onInterrupt() {}
+
+    companion object {
+        @Volatile var instance: MaxAccessibilityService? = null
+    }
+}
+
+object ScreenLocker {
+    val isEnabled: Boolean get() = MaxAccessibilityService.instance != null
+
+    /** Locks the screen. If the service is off, opens Accessibility settings so the user can enable it. */
+    fun lock(ctx: Context): Boolean {
+        val s = MaxAccessibilityService.instance
+        if (s != null && Build.VERSION.SDK_INT >= 28) {
+            return s.performGlobalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
+        }
+        openAccessibilitySettings(ctx)
+        return false
+    }
+
+    fun openAccessibilitySettings(ctx: Context) {
+        ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+}
+
+===== FILE: app/src/main/java/com/cyberos/nexuslauncher/settings/MaxSettingsHost.kt =====
+package com.cyberos.nexuslauncher.settings
+
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.annotation.StringRes
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.background
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.cyberos.nexuslauncher.R
+import com.cyberos.nexuslauncher.data.MaxStore
+import com.cyberos.nexuslauncher.data.rememberInstalledApps
+import com.cyberos.nexuslauncher.i18n.FontCatalog
+import com.cyberos.nexuslauncher.i18n.LanguageManager
+import com.cyberos.nexuslauncher.service.ScreenLocker
+import com.cyberos.nexuslauncher.theme.PremiumThemeManager
+import com.cyberos.nexuslauncher.theme.ThemeStoreScreen
+import com.cyberos.nexuslauncher.ui.BlinkingCursor
+import com.cyberos.nexuslauncher.ui.HackerPanel
+import com.cyberos.nexuslauncher.ui.HackerText
+import com.cyberos.nexuslauncher.ui.Hx
+import com.cyberos.nexuslauncher.ui.hackerBackground
+import com.cyberos.nexuslauncher.ui.rememberTypewriter
+import com.cyberos.nexuslauncher.vault.HiddenVaultScreen
+import com.cyberos.nexuslauncher.home.MaxHomeController
+
+private enum class Tab(@StringRes val label: Int) {
+    ALL(R.string.tab_all), VISUALS(R.string.tab_visuals), MOTION(R.string.tab_motion),
+    CONTROL(R.string.tab_control), SECURITY(R.string.tab_security), SYSTEM(R.string.tab_system),
+}
+
+private data class SettingsModule(val id: String, @StringRes val title: Int, val tab: Tab, val toggle: Boolean = false)
+
+private val modules = listOf(
+    SettingsModule("glow", R.string.m_glow, Tab.VISUALS, toggle = true),
+    SettingsModule("theme", R.string.m_theme, Tab.VISUALS),
+    SettingsModule("font", R.string.m_font, Tab.VISUALS),
+    SettingsModule("language", R.string.m_language, Tab.VISUALS),
+    SettingsModule("orbit", R.string.m_orbit, Tab.VISUALS),
+    SettingsModule("anim_open", R.string.m_anim_open, Tab.MOTION),
+    SettingsModule("anim_hacker", R.string.m_anim_hacker, Tab.MOTION),
+    SettingsModule("ai_agent", R.string.m_ai_agent, Tab.CONTROL),
+    SettingsModule("assistive", R.string.m_assistive, Tab.CONTROL),
+    SettingsModule("edge_swipe", R.string.m_edge_swipe, Tab.CONTROL),
+    SettingsModule("double_tap_lock", R.string.m_double_tap_lock, Tab.CONTROL, toggle = true),
+    SettingsModule("app_lock", R.string.m_app_lock, Tab.SECURITY),
+    SettingsModule("vault", R.string.m_vault, Tab.SECURITY),
+    SettingsModule("game_booster", R.string.m_game_booster, Tab.SYSTEM),
+    SettingsModule("ram_booster", R.string.m_ram_booster, Tab.SYSTEM),
+    SettingsModule("hud", R.string.m_hud, Tab.SYSTEM),
+    SettingsModule("restore", R.string.m_restore, Tab.SYSTEM),
+)
+
+/**
+ * Hacker style settings. Modules MAX already has (AI agent, assistive touch, game booster ...) are opened with
+ * [moduleHandlers] (id -> action). Language, font, theme, app lock, vault, glow and double-tap-lock are built in.
+ */
+@Composable
+fun MaxSettingsHost(
+    controller: MaxHomeController,
+    themeManager: PremiumThemeManager,
+    onClose: () -> Unit,
+    moduleHandlers: Map<String, () -> Unit> = emptyMap(),
+) {
+    val ctx = LocalContext.current
+    val store = controller.store
+    val apps = rememberInstalledApps()
+    var route by remember { mutableStateOf<String?>(null) }
+    BackHandler(enabled = route == null, onBack = onClose)
+
+    when (route) {
+        "language" -> LanguageScreen { route = null }
+        "font" -> FontScreen(store) { route = null }
+        "app_lock" -> AppLockSettingsScreen(store, apps) { route = null }
+        "vault" -> HiddenVaultScreen(controller, apps) { route = null }
+        "theme" -> ThemeStoreScreen(themeManager, onBack = { route = null })
+        else -> SettingsHome(store, onClose, onModule = { id ->
+            when (id) {
+                "language", "font", "app_lock", "vault", "theme" -> route = id
+                "glow" -> store.setBrightGlow(!store.brightGlow)
+                "double_tap_lock" -> {
+                    val v = !store.doubleTapLock
+                    store.setDoubleTapLock(v)
+                    if (v && !ScreenLocker.isEnabled) {
+                        Toast.makeText(ctx, ctx.getString(R.string.a11y_hint), Toast.LENGTH_LONG).show()
+                        ScreenLocker.openAccessibilitySettings(ctx)
+                    }
+                }
+                else -> moduleHandlers[id]?.invoke()
+            }
+        })
+    }
+}
+
+@Composable
+private fun SettingsHome(store: MaxStore, onClose: () -> Unit, onModule: (String) -> Unit) {
+    var tab by remember { mutableStateOf(Tab.ALL) }
+    val shown = modules.filter { tab == Tab.ALL || it.tab == tab }
+    val title = rememberTypewriter("> MAX.SYS // " + stringResource(R.string.settings_title).uppercase())
+
+    Column(Modifier.fillMaxSize().hackerBackground().pointerInput(Unit) { detectTapGestures { } }.padding(horizontal = 16.dp, vertical = 20.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            HackerText(title, Hx.cyan, 17.sp, bold = true)
+            BlinkingCursor(Hx.cyan)
+            Spacer(Modifier.weight(1f))
+            HackerText("[ X ]", Hx.dim, 15.sp, bold = true, modifier = Modifier.clickable(onClick = onClose).padding(8.dp))
+        }
+        HackerText("// system preferences & protocols", Hx.dim, 11.sp)
+        Spacer(Modifier.height(14.dp))
+
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(Tab.values().toList()) { t ->
+                val on = t == tab
+                HackerText(
+                    "[ " + stringResource(t.label).uppercase() + " ]",
+                    if (on) Hx.bg else Hx.green, 12.sp, bold = true,
+                    modifier = Modifier
+                        .background(if (on) Hx.green else Hx.bg)
+                        .clickable { tab = t }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                )
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
+            itemsIndexed(shown, key = { _, m -> m.id }) { i, m ->
+                ModuleCard(i + 1, m, store) { onModule(m.id) }
+            }
+            item {
+                HackerText("// MAX SYSTEM PROTOCOL  [ ${shown.size} MODULES ]", Hx.dim, 10.sp, modifier = Modifier.padding(top = 8.dp, bottom = 16.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModuleCard(index: Int, m: SettingsModule, store: MaxStore, onClick: () -> Unit) {
+    val ctx = LocalContext.current
+    val status: String? = when (m.id) {
+        "glow" -> if (store.brightGlow) "ON" else "OFF"
+        "double_tap_lock" -> if (store.doubleTapLock) "ON" else "OFF"
+        "font" -> FontCatalog.find(ctx, store.fontId).label
+        "language" -> LanguageManager.current(ctx).native
+        "app_lock" -> if (store.hasPin) "PIN" + if (store.fingerprintLock) "+FP" else "" else "OFF"
+        "vault" -> store.hidden.size.toString()
+        else -> null
+    }
+    val on = status == "ON" || (m.toggle.not() && status != null && status != "OFF")
+
+    HackerPanel(Modifier.fillMaxWidth(), borderColor = if (on) Hx.cyan else Hx.green, onClick = onClick) {
+        Row(Modifier.fillMaxWidth().padding(end = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.width(4.dp).height(64.dp).background(if (on) Hx.cyan else Hx.green.copy(alpha = 0.6f)))
+            Spacer(Modifier.width(12.dp))
+            HackerText("%02d".format(index), Hx.dim, 12.sp)
+            Spacer(Modifier.width(10.dp))
+            HackerText(
+                stringResource(m.title).uppercase(), Hx.green, 14.sp, bold = true,
+                modifier = Modifier.weight(1f).padding(vertical = 14.dp),
+            )
+            if (status != null) {
+                HackerText("[ $status ]", if (on) Hx.cyan else Hx.dim, 12.sp, bold = true)
+                Spacer(Modifier.width(8.dp))
+            }
+            if (!m.toggle) HackerText(">", Hx.green, 16.sp, bold = true)
+        }
+    }
+}
+
+===== FILE: app/src/main/java/com/cyberos/nexuslauncher/settings/SettingsScreens.kt =====
+package com.cyberos.nexuslauncher.settings
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.cyberos.nexuslauncher.R
+import com.cyberos.nexuslauncher.data.AppInfo
+import com.cyberos.nexuslauncher.data.MaxStore
+import com.cyberos.nexuslauncher.home.AppPickerDialog
+import com.cyberos.nexuslauncher.i18n.FontCatalog
+import com.cyberos.nexuslauncher.i18n.LanguageManager
+import com.cyberos.nexuslauncher.lock.PinPad
+import com.cyberos.nexuslauncher.lock.canUseBiometric
+import com.cyberos.nexuslauncher.ui.HackerButton
+import com.cyberos.nexuslauncher.ui.HackerField
+import com.cyberos.nexuslauncher.ui.HackerPanel
+import com.cyberos.nexuslauncher.ui.HackerText
+import com.cyberos.nexuslauncher.ui.Hx
+import com.cyberos.nexuslauncher.ui.LocalLauncherFont
+import com.cyberos.nexuslauncher.ui.hackerBackground
+import com.cyberos.nexuslauncher.lock.findFragmentActivity
+
+@Composable
+private fun SubScreen(title: String, onBack: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    BackHandler(onBack = onBack)
+    Column(Modifier.fillMaxSize().hackerBackground().pointerInput(Unit) { detectTapGestures { } }.padding(20.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            HackerButton("<", onBack, Hx.cyan)
+            HackerText("> " + title.uppercase(), Hx.cyan, 15.sp, bold = true)
+        }
+        Spacer(Modifier.height(14.dp))
+        Column(Modifier.weight(1f), content = content)
+    }
+}
+
+/** Settings > Language. Tapping a language saves it and restarts the launcher in that language. */
+@Composable
+fun LanguageScreen(onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    val activity = remember { ctx.findFragmentActivity() }
+    val current = remember { LanguageManager.current(ctx).tag }
+    var query by remember { mutableStateOf("") }
+    val list = LanguageManager.all.filter { query.isBlank() || it.native.contains(query, true) || it.tag.contains(query, true) }
+    SubScreen(stringResource(R.string.m_language), onBack) {
+        HackerField(query, { query = it }, "search...")
+        Spacer(Modifier.height(10.dp))
+        LazyColumn(Modifier.weight(1f)) {
+            items(list, key = { it.tag }) { l ->
+                Row(
+                    Modifier.fillMaxWidth().clickable { activity?.let { LanguageManager.apply(it, l.tag) } }.padding(vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    HackerText(l.native, if (l.tag == current) Hx.cyan else Hx.green, 16.sp, bold = l.tag == current, modifier = Modifier.weight(1f))
+                    HackerText(l.tag.uppercase() + if (l.tag == current) "  [*]" else "", Hx.dim, 12.sp)
+                }
+            }
+        }
+    }
+}
+
+/** Settings > Font style. */
+@Composable
+fun FontScreen(store: MaxStore, onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    val fonts = remember { FontCatalog.all(ctx) }
+    SubScreen(stringResource(R.string.m_font), onBack) {
+        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(fonts, key = { it.id }) { f ->
+                val on = store.fontId == f.id
+                HackerPanel(Modifier.fillMaxWidth(), borderColor = if (on) Hx.cyan else Hx.green, onClick = { store.setFont(f.id) }) {
+                    Column(Modifier.padding(14.dp)) {
+                        Row {
+                            HackerText(f.label.uppercase(), if (on) Hx.cyan else Hx.green, 13.sp, bold = true, modifier = Modifier.weight(1f))
+                            if (on) HackerText("[*]", Hx.cyan, 13.sp)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        androidx.compose.material3.Text(
+                            "The quick brown fox 0123456789 // HACK",
+                            color = Hx.green, fontSize = 15.sp, fontFamily = f.family,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Settings > App lock: fingerprint on/off, set a 4 digit PIN, manage locked apps. */
+@Composable
+fun AppLockSettingsScreen(store: MaxStore, apps: List<AppInfo>, onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    val bioAvailable = remember { canUseBiometric(ctx) }
+    // 0 = overview, 1 = enter new PIN, 2 = confirm PIN
+    var step by remember { mutableStateOf(0) }
+    var first by remember { mutableStateOf("") }
+    var errorTick by remember { mutableStateOf(0) }
+    var mismatch by remember { mutableStateOf(false) }
+    var picking by remember { mutableStateOf(false) }
+
+    SubScreen(stringResource(R.string.m_app_lock), { if (step != 0) step = 0 else onBack() }) {
+        if (step != 0) {
+            HackerText(stringResource(if (step == 1) R.string.lock_set_pin else R.string.lock_confirm_pin).uppercase(), Hx.cyan, 14.sp, bold = true)
+            if (mismatch) HackerText(stringResource(R.string.lock_mismatch).uppercase(), Hx.red, 12.sp)
+            Spacer(Modifier.height(24.dp))
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                PinPad(errorTick = errorTick, onComplete = { pin ->
+                    if (step == 1) { first = pin; mismatch = false; step = 2 }
+                    else if (pin == first) { store.setPin(pin); mismatch = false; step = 0 }
+                    else { mismatch = true; errorTick++; step = 1 }
+                })
+            }
+        } else {
+            ToggleRow(
+                stringResource(R.string.lock_fingerprint),
+                store.fingerprintLock && bioAvailable,
+                enabled = bioAvailable,
+            ) { store.setFingerprintLock(it) }
+            Row(Modifier.fillMaxWidth().clickable { step = 1 }.padding(vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                HackerText(stringResource(R.string.lock_change_pin).uppercase(), Hx.green, 14.sp, bold = true, modifier = Modifier.weight(1f))
+                HackerText(if (store.hasPin) "[ PIN ****]" else "[ -- ]", if (store.hasPin) Hx.cyan else Hx.amber, 12.sp)
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                HackerText(stringResource(R.string.lock_locked_apps).uppercase() + " [${store.lockedApps.size}]", Hx.dim, 12.sp, modifier = Modifier.weight(1f))
+                HackerButton("+", { if (store.hasPin) picking = true else step = 1 }, Hx.green)
+            }
+            LazyColumn(Modifier.weight(1f)) {
+                items(store.lockedApps.toList(), key = { it }) { pkg ->
+                    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        HackerText(store.label(pkg, apps.firstOrNull { it.pkg == pkg }?.label ?: pkg), Hx.green, 14.sp, modifier = Modifier.weight(1f), maxLines = 1)
+                        HackerButton(stringResource(R.string.act_unlock), { store.unlockApp(pkg) }, Hx.amber)
+                    }
+                }
+            }
+        }
+    }
+
+    if (picking) {
+        AppPickerDialog(stringResource(R.string.m_app_lock), apps.filter { !store.isLocked(it.pkg) }, store,
+            onDismiss = { picking = false }, onConfirm = { _, pkgs -> pkgs.forEach { store.lockApp(it) } })
+    }
+}
+
+@Composable
+internal fun ToggleRow(title: String, on: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable(enabled = enabled) { onChange(!on) }.padding(vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        HackerText(title.uppercase(), if (enabled) Hx.green else Hx.dim, 14.sp, bold = true, modifier = Modifier.weight(1f))
+        HackerText(if (on) "[ ON ]" else "[ OFF ]", if (on) Hx.cyan else Hx.dim, 13.sp, bold = true)
+    }
+}
+
+===== FILE: app/src/main/java/com/cyberos/nexuslauncher/ui/HackerUi.kt =====
+package com.cyberos.nexuslauncher.ui
+
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.CutCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.delay
+
+/** Hacker palette */
+object Hx {
+    val bg = Color(0xFF020807)
+    val panel = Color(0xFF07130F)
+    val green = Color(0xFF00FF9C)
+    val cyan = Color(0xFF00E5FF)
+    val dim = Color(0xFF5E8F80)
+    val red = Color(0xFFFF3B3B)
+    val amber = Color(0xFFFFB300)
+}
+
+/** Current launcher font (chosen in Settings > Font style). */
+val LocalLauncherFont = compositionLocalOf<FontFamily> { FontFamily.Monospace }
+
+val HackerShape = CutCornerShape(topEnd = 14.dp, bottomStart = 14.dp)
+
+@Composable
+fun HackerText(
+    text: String,
+    color: Color = Hx.green,
+    size: TextUnit = 13.sp,
+    bold: Boolean = false,
+    modifier: Modifier = Modifier,
+    maxLines: Int = Int.MAX_VALUE,
+) {
+    Text(
+        text = text,
+        modifier = modifier,
+        color = color,
+        fontSize = size,
+        fontFamily = LocalLauncherFont.current,
+        fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
+        maxLines = maxLines,
+        overflow = TextOverflow.Ellipsis,
+        letterSpacing = 0.5.sp,
+    )
+}
+
+/** Cut-corner terminal panel. */
+@Composable
+fun HackerPanel(
+    modifier: Modifier = Modifier,
+    borderColor: Color = Hx.green,
+    onClick: (() -> Unit)? = null,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .clip(HackerShape)
+            .background(Hx.panel)
+            .border(1.dp, borderColor.copy(alpha = 0.55f), HackerShape)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+        content = content,
+    )
+}
+
+@Composable
+fun HackerButton(text: String, onClick: () -> Unit, color: Color = Hx.green, modifier: Modifier = Modifier) {
+    HackerText(
+        "[ ${text.uppercase()} ]",
+        color = color,
+        size = 13.sp,
+        bold = true,
+        modifier = modifier.clickable(onClick = onClick).padding(horizontal = 8.dp, vertical = 10.dp),
+    )
+}
+
+@Composable
+fun HackerField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    hint: String,
+    modifier: Modifier = Modifier,
+    singleLine: Boolean = true,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+) {
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        singleLine = singleLine,
+        keyboardOptions = keyboardOptions,
+        textStyle = TextStyle(color = Hx.green, fontSize = 14.sp, fontFamily = LocalLauncherFont.current),
+        cursorBrush = SolidColor(Hx.green),
+        modifier = modifier
+            .fillMaxWidth()
+            .drawBehind { drawLine(Hx.green.copy(alpha = 0.5f), Offset(0f, size.height), Offset(size.width, size.height), 2f) }
+            .padding(vertical = 8.dp),
+        decorationBox = { inner ->
+            Row {
+                HackerText("> ", Hx.cyan, 14.sp)
+                Box {
+                    if (value.isEmpty()) HackerText(hint, Hx.dim, 14.sp)
+                    inner()
+                }
+            }
+        },
+    )
+}
+
+/** Terminal style dialog. */
+@Composable
+fun HackerDialog(onDismiss: () -> Unit, title: String, content: @Composable ColumnScope.() -> Unit) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        HackerPanel(Modifier.padding(20.dp).fillMaxWidth()) {
+            Column(Modifier.padding(16.dp)) {
+                HackerText("> " + title.uppercase(), Hx.cyan, 14.sp, bold = true)
+                Spacer(Modifier.height(12.dp))
+                content()
+            }
+        }
+    }
+}
+
+/** Dark background with faint scan lines. */
+fun Modifier.hackerBackground(): Modifier = this
+    .background(Hx.bg)
+    .drawBehind {
+        val step = 5.dp.toPx()
+        var y = 0f
+        while (y < size.height) {
+            drawLine(Hx.green.copy(alpha = 0.035f), Offset(0f, y), Offset(size.width, y), 1f)
+            y += step
+        }
+    }
+
+@Composable
+fun BlinkingCursor(color: Color = Hx.green) {
+    val t = rememberInfiniteTransition(label = "cursor")
+    val a by t.animateFloat(0f, 1f, infiniteRepeatable(tween(500), RepeatMode.Reverse), label = "cursorA")
+    HackerText("_", color.copy(alpha = a), 18.sp, bold = true)
+}
+
+/** Types the text out letter by letter. */
+@Composable
+fun rememberTypewriter(text: String, msPerChar: Long = 35L): String {
+    var n by remember(text) { mutableStateOf(0) }
+    LaunchedEffect(text) {
+        n = 0
+        while (n < text.length) { delay(msPerChar); n++ }
+    }
+    return text.take(n)
+}
+
+===== FILE: app/src/main/java/com/cyberos/nexuslauncher/vault/HiddenVault.kt =====
+package com.cyberos.nexuslauncher.vault
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.cyberos.nexuslauncher.R
+import com.cyberos.nexuslauncher.data.AppInfo
+import com.cyberos.nexuslauncher.data.Note
+import com.cyberos.nexuslauncher.data.rememberAppIcon
+import com.cyberos.nexuslauncher.home.AppPickerList
+import com.cyberos.nexuslauncher.home.MaxHomeController
+import com.cyberos.nexuslauncher.ui.HackerButton
+import com.cyberos.nexuslauncher.ui.HackerPanel
+import com.cyberos.nexuslauncher.ui.HackerText
+import com.cyberos.nexuslauncher.ui.Hx
+import com.cyberos.nexuslauncher.ui.LocalLauncherFont
+import com.cyberos.nexuslauncher.ui.hackerBackground
+import java.text.DateFormat
+import java.util.Date
+
+/** Hidden apps. Opened by the two finger zoom in on the app ring. */
+@Composable
+fun HiddenVaultScreen(controller: MaxHomeController, apps: List<AppInfo>, onClose: () -> Unit) {
+    val store = controller.store
+    var adding by remember { mutableStateOf(false) }
+    val selected = remember { mutableStateListOf<String>() }
+    BackHandler(onBack = { if (adding) adding = false else onClose() })
+
+    Column(Modifier.fillMaxSize().hackerBackground().pointerInput(Unit) { detectTapGestures { } }.padding(20.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            HackerText("> VAULT // " + stringResource(R.string.m_vault).uppercase(), Hx.cyan, 15.sp, bold = true, modifier = Modifier.weight(1f))
+            HackerButton("X", onClose, Hx.dim)
+        }
+        Spacer(Modifier.height(14.dp))
+
+        if (adding) {
+            HackerText(stringResource(R.string.select_apps).uppercase() + " [${selected.size}]", Hx.dim, 11.sp)
+            Spacer(Modifier.height(6.dp))
+            Box(Modifier.weight(1f)) {
+                AppPickerList(apps.filter { it.pkg !in store.hidden.toSet() }, store, selected, Modifier.fillMaxSize())
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                HackerButton(stringResource(R.string.cancel), { adding = false; selected.clear() }, Hx.dim)
+                HackerButton(stringResource(R.string.act_hide), {
+                    selected.forEach { store.hide(it); store.removeApp(it) }
+                    selected.clear(); adding = false
+                })
+            }
+        } else {
+            if (store.hidden.isEmpty()) {
+                HackerText(stringResource(R.string.vault_empty).uppercase(), Hx.dim, 13.sp)
+            }
+            LazyColumn(Modifier.weight(1f)) {
+                items(store.hidden.toList(), key = { it }) { pkg ->
+                    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        val icon = rememberAppIcon(pkg)
+                        if (icon != null) Image(icon, null, Modifier.size(40.dp)) else Spacer(Modifier.size(40.dp))
+                        Spacer(Modifier.width(12.dp))
+                        HackerText(
+                            store.label(pkg, apps.firstOrNull { it.pkg == pkg }?.label ?: pkg),
+                            Hx.green, 14.sp, modifier = Modifier.weight(1f), maxLines = 1,
+                        )
+                        HackerButton(stringResource(R.string.vault_unhide), { store.unhide(pkg) }, Hx.cyan)
+                    }
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(Hx.green.copy(alpha = 0.12f)))
+                }
+            }
+            HackerButton("+ " + stringResource(R.string.act_hide), { adding = true }, Hx.green)
+        }
+    }
+}
+
+/** Hidden notes. Opened by the two finger zoom in on the shortcut ring (switch mode). */
+@Composable
+fun HiddenNotesScreen(controller: MaxHomeController, onClose: () -> Unit) {
+    val store = controller.store
+    var editing by remember { mutableStateOf<Note?>(null) }
+    var isNew by remember { mutableStateOf(false) }
+    var text by remember { mutableStateOf("") }
+    BackHandler(onBack = { if (isNew || editing != null) { isNew = false; editing = null } else onClose() })
+
+    Column(Modifier.fillMaxSize().hackerBackground().pointerInput(Unit) { detectTapGestures { } }.padding(20.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            HackerText("> NOTES // " + stringResource(R.string.notes_title).uppercase(), Hx.cyan, 15.sp, bold = true, modifier = Modifier.weight(1f))
+            HackerButton("X", onClose, Hx.dim)
+        }
+        Spacer(Modifier.height(14.dp))
+
+        if (isNew || editing != null) {
+            HackerPanel(Modifier.fillMaxWidth().weight(1f)) {
+                BasicTextField(
+                    value = text, onValueChange = { text = it },
+                    textStyle = TextStyle(color = Hx.green, fontSize = 15.sp, fontFamily = LocalLauncherFont.current),
+                    cursorBrush = SolidColor(Hx.green),
+                    modifier = Modifier.fillMaxSize().padding(14.dp),
+                )
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                editing?.let { n ->
+                    HackerButton(stringResource(R.string.delete), { store.deleteNote(n.id); editing = null; isNew = false }, Hx.red)
+                }
+                HackerButton(stringResource(R.string.cancel), { editing = null; isNew = false }, Hx.dim)
+                HackerButton(stringResource(R.string.save), {
+                    if (text.isNotBlank()) store.saveNote(editing?.id, text.trim())
+                    editing = null; isNew = false
+                })
+            }
+        } else {
+            if (store.notes.isEmpty()) HackerText(stringResource(R.string.notes_empty).uppercase(), Hx.dim, 13.sp)
+            LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(store.notes.toList(), key = { it.id }) { n ->
+                    HackerPanel(Modifier.fillMaxWidth(), onClick = { editing = n; text = n.text }) {
+                        Column(Modifier.padding(14.dp)) {
+                            HackerText(n.text, Hx.green, 14.sp, maxLines = 3)
+                            Spacer(Modifier.height(4.dp))
+                            HackerText(DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(n.updated)), Hx.dim, 10.sp)
+                        }
+                    }
+                }
+            }
+            HackerButton("+ " + stringResource(R.string.notes_new), { text = ""; isNew = true }, Hx.green)
+        }
+    }
+}
+
+===== FILE: app/src/main/res/xml/accessibility_service_config.xml =====
+<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:canRetrieveWindowContent="false"
+    android:description="@string/a11y_description"
+    android:notificationTimeout="100" />
+
+===== FILE: app/src/main/res/values/strings.xml  (English; other languages are separate values-xx/strings.xml files in the zip) =====
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tab_all">All</string>
+    <string name="tab_visuals">Visuals</string>
+    <string name="tab_motion">Motion</string>
+    <string name="tab_control">Control</string>
+    <string name="tab_security">Security</string>
+    <string name="tab_system">System</string>
+    <string name="settings_title">Settings</string>
+    <string name="m_glow">Bright glow effect</string>
+    <string name="m_theme">Theme &amp; colors</string>
+    <string name="m_font">Font style</string>
+    <string name="m_language">Language</string>
+    <string name="m_orbit">Orbit ring &amp; icons</string>
+    <string name="m_anim_open">App opening animation</string>
+    <string name="m_anim_hacker">Hacker animation</string>
+    <string name="m_ai_agent">AI agent</string>
+    <string name="m_assistive">Assistive touch</string>
+    <string name="m_edge_swipe">Edge swipe panel</string>
+    <string name="m_double_tap_lock">Double-tap to lock</string>
+    <string name="m_app_lock">App lock</string>
+    <string name="m_vault">Hidden vault</string>
+    <string name="m_game_booster">Game booster</string>
+    <string name="m_ram_booster">RAM booster</string>
+    <string name="m_hud">HUD &amp; telemetry</string>
+    <string name="m_restore">System &amp; data restore</string>
+    <string name="home_settings">MAX Settings</string>
+    <string name="home_add_apps">Add apps</string>
+    <string name="home_create_folder">Create folder</string>
+    <string name="act_edit_icon">Edit app icon</string>
+    <string name="act_hide">Hide app</string>
+    <string name="act_lock">Lock app</string>
+    <string name="act_unlock">Unlock app</string>
+    <string name="act_info">App info</string>
+    <string name="act_play_store">Play Store</string>
+    <string name="act_uninstall">Uninstall</string>
+    <string name="act_remove">Remove from ring</string>
+    <string name="act_release">Release on an icon</string>
+    <string name="cancel">Cancel</string>
+    <string name="save">Save</string>
+    <string name="reset">Reset</string>
+    <string name="create">Create</string>
+    <string name="delete">Delete</string>
+    <string name="select_apps">Select apps</string>
+    <string name="folder_name">Folder name</string>
+    <string name="app_name_label">App name</string>
+    <string name="pick_image">Choose logo</string>
+    <string name="lock_required">Authentication required</string>
+    <string name="lock_touch">Touch the fingerprint sensor</string>
+    <string name="lock_use_pin">Use PIN</string>
+    <string name="lock_use_finger">Use fingerprint</string>
+    <string name="lock_enter_pin">Enter PIN</string>
+    <string name="lock_denied">Access denied</string>
+    <string name="lock_set_pin">Set a 4-digit PIN</string>
+    <string name="lock_confirm_pin">Confirm PIN</string>
+    <string name="lock_mismatch">PINs do not match</string>
+    <string name="lock_change_pin">Set / change PIN</string>
+    <string name="lock_fingerprint">Fingerprint unlock</string>
+    <string name="lock_locked_apps">Locked apps</string>
+    <string name="lock_need_pin">Set a PIN in Settings first</string>
+    <string name="dialer_title">Dialer</string>
+    <string name="dialer_call">Call</string>
+    <string name="dialer_unknown">Unknown number</string>
+    <string name="dialer_save_name">Save name</string>
+    <string name="dialer_name_hint">Name for this number</string>
+    <string name="dialer_calling">Calling</string>
+    <string name="vault_empty">Nothing hidden yet</string>
+    <string name="vault_unhide">Unhide</string>
+    <string name="notes_title">Hidden notes</string>
+    <string name="notes_new">New note</string>
+    <string name="notes_empty">No notes yet</string>
+    <string name="a11y_hint">Enable MAX in Accessibility settings to lock the screen</string>
+    <string name="a11y_description">Lets MAX lock the screen when you double tap the home screen</string>
+</resources>
+
+===== FILE: AndroidManifest.xml  (ADD these lines) =====
+<!-- Add these to app/src/main/AndroidManifest.xml (outside <application> unless noted) -->
+
+<uses-permission android:name="android.permission.CALL_PHONE" />
+<uses-permission android:name="android.permission.READ_CONTACTS" />
+<uses-permission android:name="android.permission.USE_BIOMETRIC" />
+<uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+
+<!-- lets the launcher see the other apps (Android 11+). Keep your existing QUERY_ALL_PACKAGES if you already use it -->
+<queries>
+    <intent>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+    </intent>
+    <intent>
+        <action android:name="android.intent.action.VIEW" />
+        <data android:scheme="market" />
+    </intent>
+</queries>
+
+<!-- inside <application ...>: add android:supportsRtl="true" (Arabic, Urdu) -->
+
+<!-- inside <application>: double tap to lock screen -->
+<service
+    android:name=".service.MaxAccessibilityService"
+    android:exported="false"
+    android:label="MAX"
+    android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+    <intent-filter>
+        <action android:name="android.accessibilityservice.AccessibilityService" />
+    </intent-filter>
+    <meta-data
+        android:name="android.accessibilityservice"
+        android:resource="@xml/accessibility_service_config" />
+</service>
+
+===== FILE: app/build.gradle  (ADD these dependencies) =====
+// app/build.gradle(.kts) dependencies (versions: use the ones your project already uses)
+implementation("androidx.compose.material:material-icons-extended")   // Fingerprint, Dialpad, VisibilityOff icons
+implementation("androidx.compose.material3:material3")
+implementation("androidx.compose.foundation:foundation")
+implementation("androidx.compose.animation:animation")
+implementation("androidx.biometric:biometric:1.1.0")                  // fingerprint lock
+implementation("androidx.fragment:fragment-ktx:1.6.2")                // FragmentActivity (needed by BiometricPrompt)
+implementation("androidx.activity:activity-compose:1.9.0")
+implementation("androidx.core:core-ktx:1.13.1")
+

@@ -1,0 +1,47 @@
+<!--
+  নিচের অংশগুলো আপনার মূল AndroidManifest.xml এ merge করুন।
+  পরিবর্তন: UnlockReceiver আর Manifest-এ নেই (Android 8+ এ কাজ করে না) —
+  FaceGuardWatcher.register() দিয়ে রানটাইমে রেজিস্টার হয়। BootReceiver যোগ হয়েছে।
+-->
+
+<!-- ===== Permissions (<application> ট্যাগের বাইরে) ===== -->
+<uses-permission android:name="android.permission.CAMERA" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+<uses-feature android:name="android.hardware.camera.front" android:required="false" />
+
+<!-- ===== <application> ট্যাগের ভিতরে ===== -->
+
+<activity
+    android:name=".faceguard.EnrollmentActivity"
+    android:exported="false"
+    android:theme="@style/Theme.MX.Compose" />
+
+<service
+    android:name=".faceguard.FaceGuardService"
+    android:exported="false"
+    android:foregroundServiceType="camera" />
+
+<!-- রিবুটের পর watcher ও শিডিউল চালু -->
+<receiver
+    android:name=".faceguard.BootReceiver"
+    android:exported="false">
+    <intent-filter>
+        <action android:name="android.intent.action.BOOT_COMPLETED" />
+    </intent-filter>
+</receiver>
+
+<!-- Device Admin — lockNow() এর জন্য আবশ্যক -->
+<receiver
+    android:name=".faceguard.FaceGuardDeviceAdminReceiver"
+    android:exported="true"
+    android:permission="android.permission.BIND_DEVICE_ADMIN">
+    <meta-data
+        android:name="android.app.device_admin"
+        android:resource="@xml/face_guard_device_admin" />
+    <intent-filter>
+        <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+    </intent-filter>
+</receiver>

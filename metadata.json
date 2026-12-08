@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix Remix CyberOS Launcher",
+  "description": "Futuristic Sci-Fi HUD launcher with rotating orbit rings, cyberpunk app drawer, dialer, and system telemetry.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,74 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="100"
+    android:viewportHeight="100">
+
+    <!-- Crossed Blade 1 (Top-Left to Bottom-Right) -->
+    <path
+        android:fillColor="#FF0055"
+        android:pathData="M16,14 L24,14 L86,76 L86,84 L78,84 L16,22 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M20,14 L14,20 L76,82 L82,76 Z" />
+
+    <!-- Crossed Blade 2 (Top-Right to Bottom-Left) -->
+    <path
+        android:fillColor="#FF0055"
+        android:pathData="M76,14 L84,14 L84,22 L22,84 L14,84 L14,76 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M80,14 L86,20 L24,82 L18,76 Z" />
+
+    <!-- Outer Sniper Crosshair Ticks -->
+    <path
+        android:fillColor="#00E5FF"
+        android:pathData="M48,4 L52,4 L50,14 Z M48,96 L52,96 L50,86 Z M4,48 L4,52 L14,50 Z M96,48 L96,52 L86,50 Z" />
+
+    <!-- Killer Skull Cranium -->
+    <path
+        android:fillColor="#15171C"
+        android:strokeColor="#00E5FF"
+        android:strokeWidth="2.5"
+        android:strokeLineJoin="round"
+        android:pathData="M30,28 C30,16 70,16 70,28 C70,36 68,44 73,49 C75,52 73,57 66,59 L64,72 C64,76 60,80 56,80 L44,80 C40,80 36,76 36,72 L34,59 C27,57 25,52 27,49 C32,44 30,36 30,28 Z" />
+
+    <!-- Forehead Cyber Seam -->
+    <path
+        android:strokeColor="#00E5FF"
+        android:strokeWidth="1.5"
+        android:pathData="M50,18 L50,34 M42,24 L58,24" />
+
+    <!-- Angular Killer Eyes (Left & Right) -->
+    <path
+        android:fillColor="#FF0055"
+        android:pathData="M35,43 L46,47 L43,55 L33,50 Z" />
+    <path
+        android:fillColor="#FF0055"
+        android:pathData="M65,43 L54,47 L57,55 L67,50 Z" />
+
+    <!-- Glowing Eye Centers -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M38,47 L42,48 L40,51 L37,49 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M62,47 L58,48 L60,51 L63,49 Z" />
+
+    <!-- Triangular Menacing Nasal Cavity -->
+    <path
+        android:fillColor="#00E5FF"
+        android:pathData="M50,54 L46,63 L54,63 Z" />
+
+    <!-- Cyber Mandible Teeth Slits -->
+    <path
+        android:strokeColor="#00E5FF"
+        android:strokeWidth="1.8"
+        android:pathData="M42,69 L42,77 M46,69 L46,77 M50,69 L50,77 M54,69 L54,77 M58,69 L58,77" />
+
+    <!-- Jaw Outline -->
+    <path
+        android:strokeColor="#FF0055"
+        android:strokeWidth="1.5"
+        android:pathData="M38,68 L62,68" />
+</vector>
